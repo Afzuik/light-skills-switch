@@ -34,12 +34,14 @@ for cpu in sys.argv[2:] or [os.uname().machine]:
 
         state = request()
         assert state["items"][0]["brief"] == "测试技能"
-        for bits in [[False, False, True, False, True, True], [True] * 6]:
+        for bits in [[False, False, False, False, False, True], [True] * 6]:
             item = state["items"][0]
             state = request(
-                stamp=state["stamp"], changes={item["id"]: bits}, allowMove=True
+                stamp=state["stamp"], changes={item["id"]: bits}, allowMove=False
             )
             assert state["items"][0]["enabled"] == bits
+            assert (skill / "SKILL.md").is_file()
+            assert not (home / ".agents/skill-switch/library").exists()
         dest = home / "export.zip"
         request(
             stamp=state["stamp"],
@@ -48,4 +50,4 @@ for cpu in sys.argv[2:] or [os.uname().machine]:
         )
         with zipfile.ZipFile(dest) as archive:
             assert archive.read("example/SKILL.md") == (skill / "SKILL.md").read_bytes()
-        print(cpu, "scan, save, move, restore and export passed")
+        print(cpu, "scan, save, disable in place, re-enable and export passed")

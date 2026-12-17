@@ -97,10 +97,10 @@ BUILTINS = {
 }
 
 SLUGS = ["codex", "kimi-code", "antigravity", "deepseek", "zcode", "claude"]
-CLAUDE = 5
+AG, DSH, ZCODE, CLAUDE = 2, 3, 4, 5
 
 
-def read_claude(raw):
+def read_object(raw):
     def distinct(pairs):
         result = {}
         for key, value in pairs:
@@ -115,13 +115,92 @@ def read_claude(raw):
             if raw.strip()
             else {}
         )
-        if not isinstance(data, dict) or not isinstance(
-            data.get("skillOverrides", {}), dict
-        ):
+        if not isinstance(data, dict):
             raise ValueError()
         return data
     except (ValueError, RecursionError):
         return None
+
+
+def mask_data(name):
+    return (
+        "---\nname: "
+        + json.dumps(name)
+        + "\ndescription: Disabled by Light Skills Switch\n"
+        "disable-model-invocation: true\nuser-invocable: false\n---\n"
+        "<!-- light-skills-switch:deepseek:v1 -->\n"
+    ).encode()
+
+
+def is_mask(folder, data):
+    entry = folder / "SKILL.md"
+    return (
+        folder.is_dir()
+        and not folder.is_symlink()
+        and not entry.is_symlink()
+        and entry.is_file()
+        and entry.stat().st_size == len(data)
+        and list(folder.iterdir()) == [entry]
+        and entry.read_bytes() == data
+    )
+
+
+def add_mask(folder, data):
+    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700)
+    try:
+        with (folder / "SKILL.md").open("xb") as f:
+            try:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            except BaseException:
+                (folder / "SKILL.md").unlink()
+                raise
+    except BaseException:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        raise
+
+
+def remove_mask(folder, data):
+    if not is_mask(folder, data):
+        raise ValueError("DeepSeek 禁用文件已被修改，未删除。")
+    (folder / "SKILL.md").unlink()
+    try:
+        folder.rmdir()
+    except OSError:
+        with (folder / "SKILL.md").open("xb") as f:
+            f.write(data)
+        raise
+
+
+def dsh_problem(path, name):
+    with Path(path).open("rb") as stream:
+        text = stream.read(16384).decode("utf-8", errors="ignore").replace("\r\n", "\n")
+    header = metadata(text[4:].split("\n---", 1)[0]) if text.startswith("---\n") else {}
+    if (
+        not re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", name)
+        or header.get("name") != name
+        or not isinstance(header.get("description"), str)
+        or not header["description"]
+    ):
+        return "DeepSeek 需要有效的 name 和 description，未创建禁用文件。"
+    truth = {"true", "yes", "on", "1"}
+    falsehood = {"false", "no", "off", "0"}
+    disabled = str(header.get("disable-model-invocation", False)).lower()
+    user = str(header.get("user-invocable", True)).lower()
+    if (
+        disabled not in truth | falsehood
+        or user not in truth | falsehood
+        or any(
+            k in header
+            for k in ("disableModelInvocation", "modelInvocable", "userInvocable")
+        )
+    ):
+        return "DeepSeek 无法识别此技能的调用设置。"
+    if disabled in truth and user in falsehood:
+        return "原文件已禁用两种调用方式，未改写共享技能。"
 
 
 def archive(row, destination):
@@ -293,7 +372,7 @@ def update(raw, changes):
     return result
 
 
-# The order matches the five columns in the app.
+# The order matches the columns in the app.
 class Switches:
     def __init__(self, home):
         self.home = home
@@ -312,6 +391,10 @@ class Switches:
             env("CLAUDE_CONFIG_DIR", ".claude") / "skills",
         ]
         self.claude = self.roots[CLAUDE].parent / "settings.json"
+        self.manifests = {
+            AG: home / ".gemini/config/skills.json",
+            ZCODE: home / ".zcode/cli/config.json",
+        }
         self.off = [self.library.parent / "disabled" / key for key in SLUGS]
         self.cfg = [r.parent / "config.toml" for r in self.roots[:2]]
 
@@ -325,21 +408,89 @@ class Switches:
                 enabled = rule["enabled"]
         return enabled
 
+    def native_enabled(self, i, row, path):
+        cfg = self.native[i]
+        if cfg is None:
+            row["problems"][i] = (
+                f"{self.manifests[i]} 无法安全读取或存在重定向，已暂停该开关。"
+            )
+            return False
+        if i == AG:
+            return row["folder"] not in cfg.get("exclude", [])
+        option = cfg.get("skills", {}).get(str(path), {})
+        if not isinstance(option, dict) or type(option.get("enable", True)) is not bool:
+            row["problems"][i] = "ZCode 的技能配置格式异常，请先检查 config.json。"
+            return False
+        return option.get("enable", True)
+
+    def set_native(self, i, row, path, enabled):
+        if self.native_enabled(i, row, path) == enabled and not row["problems"][i]:
+            return
+        if row["problems"][i]:
+            raise ValueError(row["problems"][i])
+        cfg = self.native[i]
+        if i == AG:
+            excluded = cfg.setdefault("exclude", [])
+            if enabled:
+                cfg["exclude"] = [x for x in excluded if x != row["folder"]]
+            else:
+                excluded.append(row["folder"])
+        else:
+            options = cfg.setdefault("skills", {})
+            key = str(path)
+            item = options.setdefault(key, {})
+            if enabled:
+                item.pop("enable", None)
+                if not item:
+                    del options[key]
+                if not options:
+                    del cfg["skills"]
+            else:
+                item["enable"] = False
+
     def snapshot(self):
         self.raw = [read_config(p) for p in self.cfg]
         self.conf = [load(b) for b in self.raw]
         raw = read_config(self.claude)
         self.claudeRaw = raw
-        self.settings = read_claude(raw)
+        self.settings = read_object(raw)
+        if not isinstance((self.settings or {}).get("skillOverrides", {}), dict):
+            self.settings = None
+        self.native_raw = {}
+        self.native = {}
+        for i, file in self.manifests.items():
+            try:
+                data = read_config(file)
+                cfg = read_object(data)
+            except OSError:
+                data, cfg = b"", None
+            self.native_raw[i] = data
+            if file.resolve() != file or cfg is None:
+                cfg = None
+            elif i == AG:
+                exclusions = cfg.get("exclude", [])
+                if not isinstance(exclusions, list) or not all(
+                    isinstance(x, str) for x in exclusions
+                ):
+                    cfg = None
+            elif not isinstance(cfg.get("skills", {}), dict):
+                cfg = None
+            self.native[i] = cfg
         overrides = (self.settings or {}).get("skillOverrides", {})
         rows = []
+        masks = set()
         for source in (self.shared, self.library):
             for row in scan(source):
                 split = source == self.library
                 rel = row["folder"]
                 src = source / rel
                 dst = self.library / rel
-                row.update(split=split, id=("L/" if split else "S/") + rel, issue="")
+                row.update(
+                    problems=[""] * len(self.roots),
+                    split=split,
+                    id=("L/" if split else "S/") + rel,
+                    issue="",
+                )
                 status = []
                 for i, root in enumerate(self.roots):
                     link = root / rel
@@ -355,8 +506,12 @@ class Switches:
                         status.append(ok and overrides.get(row["name"]) != "off")
                         continue
                     owned = link.is_symlink() and os.readlink(link) == str(dst)
+                    if i == DSH and not split and is_mask(link, mask_data(row["name"])):
+                        masks.add(str(link))
+                        status.append(False)
+                        continue
                     if os.path.lexists(link) and not (split and owned):
-                        row["issue"] = (
+                        row["problems"][i] = (
                             "专属目录已存在同名条目，无法安全分配。请先核对 "
                             + str(link)
                         )
@@ -368,6 +523,13 @@ class Switches:
                             )
                     else:
                         flag = self.allowed(i, row, row["path"]) if i < 2 else True
+                    if i in self.manifests:
+                        flag = self.native_enabled(i, row, row["path"]) and flag
+                    if i == DSH:
+                        problem = dsh_problem(row["path"], row["name"])
+                        if problem:
+                            row["problems"][i] = problem
+                            flag = False
                     status.append(flag)
                 if split and os.path.lexists(self.shared / rel):
                     row["issue"] = "共享目录已有同名条目，无法恢复。"
@@ -398,6 +560,8 @@ class Switches:
                     if owner == CLAUDE and rel.split("/")[0].casefold() == "synced":
                         continue
                     src = root / rel
+                    if owner == DSH and str(src) in masks:
+                        continue
                     if row["path"] in seen and not parked:
                         continue
                     seen.add(row["path"])
@@ -414,6 +578,7 @@ class Switches:
                             row["claudeIssue"] = "Claude 仅管理顶层个人技能。"
                     prefix = "" if owner == 0 else SLUGS[owner] + "/"
                     row.update(
+                        problems=[""] * len(self.roots),
                         origin=origin,
                         owner=owner,
                         id=prefix + origin + "/" + rel,
@@ -423,6 +588,13 @@ class Switches:
                         enabled=enabled,
                         parked=parked,
                     )
+                    if owner in self.manifests:
+                        active_path = (
+                            personal / rel / "SKILL.md" if parked else row["path"]
+                        )
+                        enabled[owner] = (
+                            self.native_enabled(owner, row, active_path) and not parked
+                        )
                     if 2 <= owner < CLAUDE:
                         other = (personal if parked else self.off[owner]) / rel
                         if os.path.lexists(other):
@@ -452,6 +624,15 @@ class Switches:
                             title=row["title"] or title, brief=row["brief"] or brief
                         )
                     rows.append(row)
+        for i in (DSH, ZCODE):
+            names = {
+                r["name"].casefold()
+                for r in rows
+                if r["owner"] == i and not r["parked"]
+            }
+            for r in rows:
+                if r["owner"] == -1 and r["name"].casefold() in names:
+                    r["problems"][i] = "该软件已有同名个人技能，请先处理重名。"
         claude_names = Counter(
             r["name"].casefold() for r in rows if r["owner"] == CLAUDE
         )
@@ -479,7 +660,8 @@ class Switches:
             )
         )
         stamp = hashlib.sha256(
-            b"\x00".join(self.raw + [raw]) + json.dumps(rows, sort_keys=True).encode()
+            b"\x00".join(self.raw + [raw, *self.native_raw.values()])
+            + json.dumps(rows, sort_keys=True).encode()
         ).hexdigest()
         return dict(stamp=stamp, items=rows, roots=[str(p) for p in self.roots])
 
@@ -499,6 +681,7 @@ class Switches:
         actions = []
         edits = [{}, {}]
         claudeEdits = {}
+        native_changes = set()
 
         def checkdir(root):
             if root.is_symlink() or root.resolve() != root:
@@ -516,6 +699,9 @@ class Switches:
                 or any(type(b) != bool for b in bits)
             ):
                 raise ValueError("无效的开关组合。")
+            for i, reason in enumerate(row["problems"]):
+                if reason and (row["split"] or bits[i] != row["enabled"][i]):
+                    raise ValueError(reason)
             if bits[CLAUDE] != row["enabled"][CLAUDE] and row.get("claudeIssue"):
                 raise ValueError(row["claudeIssue"])
             if row["origin"] != "shared":
@@ -533,14 +719,22 @@ class Switches:
                 elif owner < 2:
                     for path in {row["entry"], row["path"]}:
                         edits[owner][path] = bits[owner]
+                elif owner in self.manifests and not row["parked"]:
+                    self.set_native(owner, row, row["path"], bits[owner])
+                    native_changes.add(owner)
                 else:
                     if req.get("allowMove") is not True:
                         raise ValueError("请先确认技能位置变更。")
                     for root in (self.roots[owner], self.off[owner]):
                         checkdir(root)
-                    if self.roots.count(self.roots[owner]) > 1 or self.roots[owner] in (
-                        self.library,
-                        self.shared,
+                    if (
+                        self.shared in self.roots[owner].parents
+                        or self.roots.count(self.roots[owner]) > 1
+                        or self.roots[owner]
+                        in (
+                            self.library,
+                            self.shared,
+                        )
                     ):
                         raise ValueError("软件的技能目录重叠，无法独立控制。")
                     rel = row["folder"]
@@ -548,70 +742,85 @@ class Switches:
                     off = self.off[owner] / rel
                     a, b = (off, live) if row["parked"] else (live, off)
                     actions.append(("move", a, b))
+                    if owner in self.manifests:
+                        self.set_native(owner, row, live / "SKILL.md", True)
+                        native_changes.add(owner)
                 continue
             rel = row["folder"]
             shared = self.shared / rel
             stored = self.library / rel
-            split = not all(bits[2:CLAUDE])
-            if split or row["split"]:
-                for root in [self.shared, self.library, *self.roots[:CLAUDE]]:
+            # Old versions moved shared skills out of the discovery root.
+            # Only allow the reverse operation, after explicit confirmation.
+            restore = row["split"]
+            if restore:
+                if req.get("allowMove") is not True:
+                    raise ValueError("请先确认恢复共享技能。")
+                if row.get("claudeIssue"):
+                    raise ValueError(row["claudeIssue"])
+                for root in [self.shared, self.library, *self.roots]:
                     checkdir(root)
                 if (
                     len(set(self.roots + [self.shared, self.library]))
                     != len(self.roots) + 2
                 ):
                     raise ValueError("软件的技能目录重叠，无法独立控制。")
-            if split != row["split"]:
-                if req.get("allowMove") != True:
-                    raise ValueError("请先确认目录调整。")
-                if split:
-                    actions.append(("move", shared, stored))
+            path = shared / "SKILL.md"
             for i, root in enumerate(self.roots):
+                changed = bits[i] != row["enabled"][i]
+                if not changed and not restore:
+                    continue
                 link = root / rel
                 if i == CLAUDE:
-                    oldtarget = stored if row["split"] else shared
-                    newtarget = stored if split else shared
                     linked = row.get("claudeLink", False)
-                    changed = bits[i] != row["enabled"][i]
-                    if (
-                        linked
-                        and oldtarget != newtarget
-                        or (changed and bits[i] and not linked)
-                    ):
+                    if (restore and linked) or (changed and bits[i] and not linked):
                         checkdir(root)
                         if root in [self.shared, self.library, *self.roots[:CLAUDE]]:
                             raise ValueError("Claude 的技能目录与其他软件重叠。")
                         if linked:
-                            actions.append(("unlink", link, oldtarget))
-                        actions.append(("link", link, newtarget))
+                            actions.append(("unlink", link, stored))
+                        actions.append(("link", link, shared))
                     if changed and (not bits[i] or row["claudeMode"] == "off"):
                         claudeEdits[row["name"]] = "on" if bits[i] else "off"
                     continue
-                have = (
-                    row["split"]
-                    and link.is_symlink()
-                    and os.readlink(link) == str(stored)
-                )
-                want = split and bits[i]
-                if have != want:
-                    actions.append(("link" if want else "unlink", link, stored))
+                if restore and link.is_symlink() and os.readlink(link) == str(stored):
+                    actions.append(("unlink", link, stored))
                 if i < 2:
-                    if not split:
-                        path = shared / "SKILL.md"
-                        if self.allowed(i, row, path) != bits[i]:
-                            edits[i][str(path)] = bits[i]
-                    elif want:
-                        for path in (link / "SKILL.md", stored / "SKILL.md"):
-                            if not self.allowed(i, row, path):
-                                edits[i][str(path)] = True
-            if not split and row["split"]:
-                actions.append(("move", stored, shared))
+                    if self.allowed(i, row, path) != bits[i]:
+                        edits[i][str(path)] = bits[i]
+                elif i in self.manifests:
+                    if (
+                        self.native_enabled(i, row, path) != bits[i]
+                        or row["problems"][i]
+                    ):
+                        self.set_native(i, row, path, bits[i])
+                        native_changes.add(i)
+                elif i == DSH and (not restore or not bits[i]):
+                    checkdir(root)
+                    if (
+                        self.roots.count(root) != 1
+                        or root in [self.shared, self.library]
+                        or self.shared in root.parents
+                    ):
+                        raise ValueError("DeepSeek 技能目录重叠，未创建禁用文件。")
+                    actions.append(
+                        ("unmask" if bits[i] else "mask", link, mask_data(row["name"]))
+                    )
+            if restore:
+                actions.append(("restore", stored, shared))
         configs = []
         for i, options in enumerate(edits):
             if options:
                 src = self.cfg[i].resolve()
                 raw = self.raw[i]
                 configs.append((src, raw, update(raw, options)))
+        for i in sorted(native_changes):
+            data = (
+                json.dumps(
+                    self.native[i], ensure_ascii=False, indent=2, allow_nan=False
+                )
+                + "\n"
+            ).encode()
+            configs.append((self.manifests[i], self.native_raw[i], data))
         if claudeEdits:
             if self.settings is None:
                 raise ValueError("无法解析 Claude 配置，未修改。")
@@ -623,7 +832,15 @@ class Switches:
             configs.append((self.claude.resolve(), self.claudeRaw, encoded))
         with ExitStack() as rollback:
             for op, a, b in actions:
-                if op == "move":
+                if op == "restore":
+                    continue
+                if op == "mask":
+                    add_mask(a, b)
+                    rollback.callback(remove_mask, a, b)
+                elif op == "unmask":
+                    remove_mask(a, b)
+                    rollback.callback(add_mask, a, b)
+                elif op == "move":
                     move(a, b)
                     rollback.callback(move, b, a)
                 elif op == "link":
@@ -638,6 +855,11 @@ class Switches:
                     write(p.with_name(p.name + ".skill-switch.bak"), old)
                 replace(p, old, new)
                 rollback.callback(replace, p, new, old if existed else None)
+            # Publish restored files only after the new per-agent settings are in place.
+            for op, a, b in actions:
+                if op == "restore":
+                    move(a, b)
+                    rollback.callback(move, b, a)
             result = self.snapshot()
             after = {(r["owner"], r["origin"], r["folder"]): r for r in result["items"]}
             for k, bits in changes.items():

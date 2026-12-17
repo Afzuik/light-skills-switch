@@ -4,7 +4,9 @@
 
 ## 下载安装
 
-**[下载 macOS 通用版 DMG](https://github.com/Afzuik/light-skills-switch/releases/download/v3.1.0/Light-Skills-Switch-3.1.0-universal.dmg)** · [版本说明和 SHA-256 校验文件](https://github.com/Afzuik/light-skills-switch/releases/latest)
+[从 GitHub Releases 下载 macOS 通用版 DMG 和 SHA-256 校验文件](https://github.com/Afzuik/light-skills-switch/releases/latest)
+
+**共享技能原位开关从 3.2.0 开始支持。** 请核对安装包版本。3.1.0 在部分开关组合下会把技能移出共享目录。
 
 支持 macOS 14 及以上版本，适用于 Apple 芯片和 Intel Mac。安装包已内置 Python 运行环境，无需另装 Python 或开发工具。
 
@@ -54,17 +56,26 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 | --- | --- | --- |
 | Codex | `~/.codex/skills/` | 按路径写入 `config.toml`，同时识别 `.system/` |
 | Kimi Code | `~/.kimi-code/skills/` | 按路径写入 `config.toml` |
-| Antigravity | `~/.gemini/config/skills/` | 停用时移出扫描目录，启用时恢复 |
+| Antigravity | `~/.gemini/config/skills/` | 在 `~/.gemini/config/skills.json` 中按文件夹名排除 |
 | DeepSeek Harness | `~/.dsh/skills/` | 停用时移出扫描目录，启用时恢复 |
-| ZCode | `~/.zcode/skills/` | 停用时移出扫描目录，启用时恢复 |
+| ZCode | `~/.zcode/skills/` | 在 `~/.zcode/cli/config.json` 中按入口文件绝对路径控制 |
 | Claude Code | `~/.claude/skills/` | 使用 `settings.json` 中按名称匹配的 `skillOverrides` |
 
 启动应用时可读取 `CODEX_HOME`、`KIMI_CODE_HOME`、`DSH_HOME` 和 `CLAUDE_CONFIG_DIR`。列表反映本地文件与受支持的配置。项目级规则、插件、组织策略和客户端版本仍可能影响实际加载结果。
 
+### 共享技能如何停用
+
+开关不会移走 `~/.agents/skills/` 中的技能，也不会写入共享的 `SKILL.md`。其他只扫描此目录的软件仍能发现原文件。项目、插件和远程主机中的副本可能有自己的优先级。
+
+- **[ZCode](https://zcode.z.ai/cn/docs/skill)** 按本机 4.2.1 版本的读写方式，在 `skills` 下以 `SKILL.md` 的绝对路径为键，关闭时写入 `"enable": false`。重新启用时移除该字段，保留其他配置。该文件格式可能随客户端版本变化。
+- **[Antigravity](https://antigravity.google/docs/customization-discovery/)** 使用个人发现清单的顶层 `exclude`。匹配的是文件夹名，Antigravity 在其他位置的同名技能也可能被排除。工具保留其他排除项、`entries` 和 `inherits`。
+- **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.md)** 的原生标记写在技能文件内。工具利用个人目录优先级，在 `~/.dsh/skills/<文件夹>/SKILL.md` 中创建同名占位文件，设置 `disable-model-invocation: true` 和 `user-invocable: false`，分别关闭模型和用户调用。占位文件不含原技能指令。启用时只移除内容完全匹配且目录中无其他文件的占位文件。已有个人技能同名时暂停该开关。
+- 某款软件的配置格式无法安全识别时，相应开关会提示原因。工具不会因为该配置异常而改为移动共享技能。
+
 ### 文件变更与恢复
 
-- 停用的个人技能会保存在 `~/.agents/skill-switch/disabled/<软件>/`。遇到同名文件时会提示冲突，防止覆盖。
-- 需要让 Antigravity、DeepSeek Harness 或 ZCode 中的部分软件看不到某个共享技能时，工具会在确认后把该技能移至 `~/.agents/skill-switch/library/`，并在需要的个人目录创建链接。只扫描共享目录的其他软件也会失去该技能。上述三款软件全部重新启用后，工具将技能移回原处。
+- 旧版已移入 `~/.agents/skill-switch/library/` 的技能，在「软件共享」中点击「恢复到共享目录」，再保存并确认。修改这类技能的开关也会提示恢复。恢复时按当前选项配置各软件，并将原目录放回 `~/.agents/skills/`。其他扫描共享目录的软件将重新发现该技能。
+- DeepSeek **个人技能**停用时仍需确认移至 `~/.agents/skill-switch/disabled/deepseek/`。旧版停用的个人技能也能在确认后恢复。同名冲突时不会覆盖文件。
 - Claude Code 首次启用共享技能时会建立本地链接。Claude 聊天和 Cowork 使用账号中的技能。可以从 Claude Code 管理页导出 ZIP，检查文件内容后手动上传。工具不会自动上传技能。
 - 写入非空配置前会在同目录保留最近一次 `.skill-switch.bak` 备份。保存前会复查扫描结果，防止应用覆盖外部更改。关闭技能不会撤销文件访问权或清除已有会话内容。
 
@@ -78,6 +89,6 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 python3 -IB Tests/test_switch.py
 ```
 
-测试使用临时目录，覆盖六款软件的 64 种开关组合、同名个人技能隔离、ZIP 导出、保存失败回滚和过期配置保护。测试不需要登录任何 AI 服务，也不验证各客户端的实际加载行为。
+测试使用临时目录，覆盖六款软件的 64 种开关组合、共享路径和内容保持不变、旧版目录恢复、同名个人技能隔离、异常配置保护、ZIP 导出、保存失败回滚和过期配置保护。测试不需要登录任何 AI 服务，也不验证各客户端的实际加载行为。
 
 PyYAML 的许可声明见 [Resources/PyYAML-LICENSE](Resources/PyYAML-LICENSE)。

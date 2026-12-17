@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct Entry: Codable, Identifiable {
   let path, name, folder, id, issue, title, brief, original, detail: String
   let split: Bool
+  let problems: [String]
   let origin: String
   let claudeIssue, claudeMode: String?
   let owner: Int
@@ -32,20 +33,21 @@ func backend(_ request: Message) throws -> Snapshot {
   let input = Pipe()
   let output = Pipe()
   #if BUNDLED_PYTHON
-  task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/SkillBackend")
+    task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/SkillBackend")
   #else
-  let configured = Bundle.main.object(forInfoDictionaryKey: "SkillSwitchPython") as? String
-  let candidates = [configured, "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].compactMap {
-    $0
-  }
-  guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-  else {
-    throw CocoaError(.fileNoSuchFile)
-  }
-  task.executableURL = URL(fileURLWithPath: python)
-  task.arguments = [
-    "-I", "-B", Bundle.main.url(forResource: "settings", withExtension: "py")!.path,
-  ]
+    let configured = Bundle.main.object(forInfoDictionaryKey: "SkillSwitchPython") as? String
+    let candidates = [configured, "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].compactMap
+    {
+      $0
+    }
+    guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    else {
+      throw CocoaError(.fileNoSuchFile)
+    }
+    task.executableURL = URL(fileURLWithPath: python)
+    task.arguments = [
+      "-I", "-B", Bundle.main.url(forResource: "settings", withExtension: "py")!.path,
+    ]
   #endif
   task.standardInput = input
   task.standardOutput = output
@@ -66,9 +68,12 @@ struct Panel: View {
   @State var saved = false
   @State var discard = false
   @State var busy = false
+  @State var restoreIDs: Set<String> = []
   var changes: [String: [Bool]] {
     Dictionary(
-      uniqueKeysWithValues: rows.filter { initial[$0.id] != $0.enabled }.map { ($0.id, $0.enabled) }
+      uniqueKeysWithValues: rows.filter {
+        initial[$0.id] != $0.enabled || restoreIDs.contains($0.id)
+      }.map { ($0.id, $0.enabled) }
     )
   }
   @State var confirming = false
@@ -76,7 +81,13 @@ struct Panel: View {
   let names = ["Codex", "Kimi Code", "Antigravity", "DeepSeek", "ZCode", "Claude"]
   let full = ["Codex", "Kimi Code", "Antigravity", "DeepSeek Harness", "ZCode", "Claude Code"]
   func locked(_ row: Entry, _ j: Int) -> Bool {
-    !row.issue.isEmpty || (j == 5 && row.claudeIssue != nil)
+    !reason(row, j).isEmpty
+  }
+  func reason(_ row: Entry, _ j: Int) -> String {
+    if !row.issue.isEmpty { return row.issue }
+    if row.split { return row.problems.first(where: { !$0.isEmpty }) ?? row.claudeIssue ?? "" }
+    if j == 5 { return row.claudeIssue ?? "" }
+    return row.problems[j]
   }
   func exportZip(_ row: Entry) {
     let picker = NSSavePanel()
@@ -110,17 +121,16 @@ struct Panel: View {
   }
   var sharedMoves: [Entry] {
     rows.filter {
-      $0.origin == "shared" && $0.issue.isEmpty && $0.split == $0.enabled[2..<5].allSatisfy({ $0 })
+      $0.split && (restoreIDs.contains($0.id) || initial[$0.id] != $0.enabled)
     }
   }
   var localMoves: [Entry] {
     rows.filter {
-      $0.owner >= 2 && $0.owner < 5 && $0.issue.isEmpty && initial[$0.id] != $0.enabled
+      ($0.owner == 3 || $0.parked) && $0.issue.isEmpty && initial[$0.id] != $0.enabled
     }
   }
   var moving: [Entry] { sharedMoves + localMoves }
   var moveText: String {
-    let out = sharedMoves.filter { !$0.split }.map(\.folder)
     let back = sharedMoves.filter { $0.split }.map(\.folder)
     var lines = [String]()
     if !localMoves.isEmpty {
@@ -129,12 +139,6 @@ struct Panel: View {
         lines.append(full[row.owner] + " · " + (row.parked ? "恢复 " : "停用 ") + row.folder)
       }
       if localMoves.count > 8 { lines.append("另有 " + String(localMoves.count - 8) + " 项。") }
-    }
-    if !out.isEmpty {
-      lines.append(
-        "移至 ~/.agents/skill-switch/library/ 的技能共 " + String(out.count) + " 个，包含 "
-          + out.prefix(5).joined(separator: "、") + "。")
-      lines.append("应用会给启用的软件创建专属目录链接。其他只读取 ~/.agents/skills 的工具将无法发现这些技能，原路径也会改变。")
     }
     if !back.isEmpty {
       lines.append(
@@ -196,7 +200,12 @@ struct Panel: View {
         }
       }.buttonStyle(.plain).help(desc + "\n点击查看原文或编辑中文说明")
       HStack(spacing: 8) {
-        Text(row.split ? "独立分配" : "共享目录").foregroundStyle(.secondary)
+        Text(row.split ? "旧版独立分配" : "共享目录").foregroundStyle(.secondary)
+        if row.split && !locked(row, 0) {
+          Button(restoreIDs.contains(row.id) ? "取消恢复" : "恢复到共享目录") {
+            if !restoreIDs.insert(row.id).inserted { restoreIDs.remove(row.id) }
+          }.buttonStyle(.link).disabled(initial[row.id] != row.enabled)
+        }
         if notes[row.noteKey] != nil {
           Text("自定义").foregroundStyle(.teal)
         } else if row.brief.isEmpty && translated[row.original] != nil {
@@ -248,6 +257,7 @@ struct Panel: View {
         }
         roots = data.roots ?? []
         rows = items
+        restoreIDs.removeAll()
         stamp = version
         initial = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.enabled) })
         saved = save
@@ -287,7 +297,9 @@ struct Panel: View {
     ["shared": "~/.agents/skills", "personal": localPath, "builtin": localPath + "/.system"]
   }
   func belongs(_ row: Entry) -> Bool { row.owner == -1 || row.owner == selected }
-  var countOn: Int { rows.filter { belongs($0) && $0.enabled[selected] && $0.issue.isEmpty }.count }
+  var countOn: Int {
+    rows.filter { belongs($0) && $0.enabled[selected] && !locked($0, selected) }.count
+  }
   var chooser: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("选择共享页显示的软件").font(.headline)
@@ -381,16 +393,20 @@ struct Panel: View {
           }
         } else {
           Text(
-            selected < 2
-              ? "个人技能通过配置开关管理，原文件保留。实际可用技能以当前客户端为准。"
-              : "关闭个人技能时，经确认后移到本机停用目录。重新启用时恢复原位。软件内的禁用设置仍然有效。"
+            selected == 3
+              ? "共享技能通过 DeepSeek 专属目录的同名禁用文件控制。停用个人技能需确认移动。"
+              : selected == 2
+                ? "按文件夹名排除技能，Antigravity 在其他位置的同名技能也可能受影响。"
+                : "通过软件配置管理开关，保留技能原文件。实际可用技能以当前客户端为准。"
           )
           .foregroundStyle(.secondary)
         }
       } else {
-        Text("这里只显示共享目录中的技能。点击“选择软件”调整显示列，隐藏的软件保留原有开关状态。")
+        Text("共享技能保留在 ~/.agents/skills/。隐藏软件列会保留原有开关状态。")
+        if columns.contains(2) { Text("Antigravity 按文件夹名排除技能，其他位置的同名技能也可能受影响。") }
+        if columns.contains(3) { Text("关闭 DeepSeek 时，仅在其个人目录添加同名禁用文件。重新启用时移除。") }
         if columns.contains(5) { Text("Claude 列仅管理本机 Claude Code。首次启用时会在 Claude 的个人技能目录创建链接。") }
-        Text("关闭 Antigravity、DeepSeek Harness 或 ZCode 的共享技能时，可能需要移动文件。保存前会列出变更。")
+        if rows.contains(where: { $0.split }) { Text("旧版独立分配的技能可恢复到共享目录。修改其开关时也会提示恢复。") }
       }
     }.font(.callout).fixedSize(horizontal: false, vertical: true)
   }
@@ -491,8 +507,8 @@ struct Panel: View {
           locked(row, selected))
       }
       if !row.issue.isEmpty { Text(row.issue).font(.caption).foregroundStyle(.orange) }
-      if selected == 5, let why = row.claudeIssue {
-        Text(why).font(.caption).foregroundStyle(.orange)
+      if row.issue.isEmpty && locked(row, selected) {
+        Text(reason(row, selected)).font(.caption).foregroundStyle(.orange)
       }
       if selected == 5 && row.enabled[5] && row.claudeMode == "user-invocable-only" {
         Text("Claude 仅允许手动调用").font(.caption).foregroundStyle(.secondary)
@@ -516,7 +532,7 @@ struct Panel: View {
       Text("技能 · \(rows.filter(matches).count)").font(.headline).frame(
         maxWidth: .infinity, alignment: .leading)
       ForEach(columns, id: \.self) { j in
-        let n = rows.filter { $0.origin == "shared" && $0.issue.isEmpty && $0.enabled[j] }.count
+        let n = rows.filter { $0.origin == "shared" && !locked($0, j) && $0.enabled[j] }.count
         VStack(spacing: 3) {
           Text(names[j]).fontWeight(.semibold)
           Text("已启用 \(n)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -544,11 +560,15 @@ struct Panel: View {
               .help(full[j] + " · " + (row.enabled[j] ? "启用" : "关闭"))
           } else {
             Text("—").foregroundStyle(.secondary).frame(width: 88).help(
-              row.claudeIssue ?? row.issue)
+              reason(row, j))
           }
         }
       }
-      if !row.issue.isEmpty {
+      if row.issue.isEmpty {
+        ForEach(columns.filter { locked(row, $0) }, id: \.self) { j in
+          Text(full[j] + " · " + reason(row, j)).font(.caption).foregroundStyle(.orange)
+        }
+      } else {
         Text(row.issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
       }
     }.padding(.horizontal, 15).padding(.vertical, 13)
@@ -583,7 +603,10 @@ struct Panel: View {
       if busy {
         ProgressView().controlSize(.small)
       } else if !changes.isEmpty {
-        Text("已更改 \(changes.count) 个技能，需移动 \(moving.count) 项").foregroundStyle(.secondary)
+        Text(
+          moving.isEmpty
+            ? "已更改 \(changes.count) 个技能，原文件保留" : "已更改 \(changes.count) 个技能，需移动 \(moving.count) 项"
+        ).foregroundStyle(.secondary)
       } else if saved {
         Label("已保存，请重启相关软件", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
       } else {
@@ -591,6 +614,7 @@ struct Panel: View {
       }
       Spacer()
       Button("撤销更改") {
+        restoreIDs.removeAll()
         for i in rows.indices { if let value = initial[rows[i].id] { rows[i].enabled = value } }
       }.disabled(changes.isEmpty)
       Button("保存") { if moving.isEmpty { reload(save: true) } else { confirming = true } }
