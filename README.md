@@ -2,7 +2,19 @@
 
 一个用 SwiftUI 构建的 macOS 桌面工具，集中查看和开关六款 AI 编程助手的本地技能。可以按软件查看个人技能，也可以在同一张表中决定哪些软件能使用某个共享技能。
 
-## 快速开始
+## 下载安装
+
+**[下载 macOS 通用版 DMG](https://github.com/Afzuik/light-skills-switch/releases/download/v3.1.0/Light-Skills-Switch-3.1.0-universal.dmg)** · [版本说明和 SHA-256 校验文件](https://github.com/Afzuik/light-skills-switch/releases/latest)
+
+支持 macOS 14 及以上版本，适用于 Apple 芯片和 Intel Mac。安装包已内置 Python 运行环境，无需另装 Python 或开发工具。
+
+1. 打开下载的 DMG，将「技能开关」拖到右侧的「应用程序」文件夹。
+2. 推出磁盘映像，从「应用程序」打开「技能开关」。
+3. 在「技能管理」中选择软件，或到「软件共享」选择要显示的列。
+
+本版采用本地签名，未使用 Apple Developer ID 签名，也未经过 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。请先核对下载来源和校验值，参考 [Apple 关于安全打开 App 的说明](https://support.apple.com/zh-cn/102445)。
+
+## 从源码构建
 
 需要 macOS 14 或更高版本、带 macOS 26 SDK 的 Xcode Command Line Tools，以及 Python 3.11 或更高版本和 pip。已在 Apple Silicon 上构建验证。
 
@@ -13,7 +25,19 @@ cd light-skills-switch
 open "build/技能开关.app"
 ```
 
-构建脚本会将固定版本的 PyYAML 安装到临时目录，打包所需的 Python 模块，生成应用图标，编译并做本地签名，最后运行测试。应用运行时仍需本机 Python。可用 `PYTHON=/path/to/python3 ./build.sh` 指定解释器。
+构建脚本会将固定版本的 PyYAML 安装到临时目录，打包所需的 Python 模块，生成应用图标，编译并做本地签名，最后运行测试。通过这一步生成的开发版运行时仍需本机 Python。可用 `PYTHON=/path/to/python3 ./build.sh` 指定解释器。
+
+### 构建通用安装包
+
+在 macOS 上执行以下脚本。第一步下载并校验 Python 3.14.11 的官方 macOS 安装包，只提取所需的运行文件，不会在系统中安装 Python。第二步生成可拖放安装的磁盘映像与校验文件。
+
+```bash
+./Scripts/package.sh
+python3 Tests/test_packaged.py "build/universal/技能开关.app"
+./Scripts/dmg.sh
+```
+
+通用版在 `build/universal/` 下生成，DMG 和 SHA-256 文件位于 `build/`。应用包含 CPython 许可声明和 PyYAML 许可声明。构建脚本使用本地签名，不执行公证或发布。
 
 ## 使用
 

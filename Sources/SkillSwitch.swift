@@ -31,6 +31,9 @@ func backend(_ request: Message) throws -> Snapshot {
   let task = Process()
   let input = Pipe()
   let output = Pipe()
+  #if BUNDLED_PYTHON
+  task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/SkillBackend")
+  #else
   let configured = Bundle.main.object(forInfoDictionaryKey: "SkillSwitchPython") as? String
   let candidates = [configured, "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].compactMap {
     $0
@@ -43,6 +46,7 @@ func backend(_ request: Message) throws -> Snapshot {
   task.arguments = [
     "-I", "-B", Bundle.main.url(forResource: "settings", withExtension: "py")!.path,
   ]
+  #endif
   task.standardInput = input
   task.standardOutput = output
   let payload = try JSONEncoder().encode(request)
@@ -248,7 +252,7 @@ struct Panel: View {
         initial = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.enabled) })
         saved = save
       } catch {
-        failure = "无法运行配置工具。请检查 Python 3.11 或更高版本是否可用，必要时重新构建。\n" + error.localizedDescription
+        failure = "无法运行配置工具。请确认应用及其运行环境完整。\n" + error.localizedDescription
       }
     }
   }
