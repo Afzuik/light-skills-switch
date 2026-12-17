@@ -9,6 +9,7 @@ struct Entry: Codable, Identifiable {
   let split: Bool
   let problems: [String]
   let origin: String
+  let group, source: String?
   let claudeIssue, claudeMode: String?
   let owner: Int
   let parked: Bool
@@ -25,6 +26,8 @@ struct Message: Encodable {
   let stamp: String
   let changes: [String: [Bool]]?
   let allowMove: Bool
+  var presets = true
+  var allowPlugins = false
   var exportID: String? = nil
   var destination: String? = nil
 }
@@ -126,13 +129,25 @@ struct Panel: View {
   }
   var localMoves: [Entry] {
     rows.filter {
-      ($0.owner == 3 || $0.parked) && $0.issue.isEmpty && initial[$0.id] != $0.enabled
+      (($0.owner == 3 && $0.origin == "personal") || $0.parked) && $0.issue.isEmpty
+        && initial[$0.id] != $0.enabled
     }
   }
   var moving: [Entry] { sharedMoves + localMoves }
+  var pluginChanges: [String] {
+    Set(
+      rows.filter { $0.group != nil && initial[$0.id] != $0.enabled }.compactMap { row in
+        row.group.map { (row.enabled[4] ? "启用 " : "关闭 ") + $0 }
+      }
+    ).sorted()
+  }
   var moveText: String {
     let back = sharedMoves.filter { $0.split }.map(\.folder)
     var lines = [String]()
+    if !pluginChanges.isEmpty {
+      lines.append("ZCode 会一并切换这些插件的全部技能和其他功能。启用插件还可能加载其工具和自动化脚本。")
+      lines.append(pluginChanges.joined(separator: "\n"))
+    }
     if !localMoves.isEmpty {
       lines.append("个人技能停用后保存在 ~/.agents/skill-switch/disabled/ 下各软件的独立目录，重新启用时原位恢复。")
       for row in localMoves.prefix(8) {
@@ -223,19 +238,30 @@ struct Panel: View {
   func matches(_ row: Entry) -> Bool {
     if individual {
       if !belongs(row) { return false }
-      if scope != "all" && row.origin != scope { return false }
+      if scope == "all" ? row.origin == "preset" : row.origin != scope { return false }
     } else if row.origin != "shared" {
       return false
     }
     return search.isEmpty
-      || [row.name, row.folder, row.title, row.detail, row.original, brief(row)].contains {
-        $0.localizedCaseInsensitiveContains(search)
-      }
+      || [row.name, row.folder, row.title, row.detail, row.original, row.source ?? "", brief(row)]
+        .contains {
+          $0.localizedCaseInsensitiveContains(search)
+        }
+  }
+  func change(_ row: Entry, to value: Bool) {
+    for i in rows.indices
+    where rows[i].id == row.id || (row.group != nil && row.group == rows[i].group) {
+      if !locked(rows[i], selected) { rows[i].enabled[selected] = value }
+    }
+  }
+  func batchable(_ row: Entry) -> Bool {
+    matches(row) && !locked(row, selected)
+      && (row.group == nil || (scope == "plugin" && search.isEmpty))
   }
   func setVisible(_ value: Bool) {
     for i in rows.indices where matches(rows[i]) && rows[i].issue.isEmpty {
       if individual {
-        if !locked(rows[i], selected) { rows[i].enabled[selected] = value }
+        if batchable(rows[i]) { rows[i].enabled[selected] = value }
         continue
       }
       for j in columns where (target == -1 || target == j) && !locked(rows[i], j) {
@@ -245,7 +271,8 @@ struct Panel: View {
   }
   func reload(save: Bool = false) {
     let request = Message(
-      stamp: stamp, changes: save ? changes : nil, allowMove: save && !moving.isEmpty)
+      stamp: stamp, changes: save ? changes : nil, allowMove: save && !moving.isEmpty,
+      allowPlugins: save && !pluginChanges.isEmpty)
     busy = true
     Task {
       defer { busy = false }
@@ -257,6 +284,7 @@ struct Panel: View {
         }
         roots = data.roots ?? []
         rows = items
+        if !sources.contains(scope) { scope = "all" }
         restoreIDs.removeAll()
         stamp = version
         initial = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.enabled) })
@@ -282,9 +310,36 @@ struct Panel: View {
   var selected: Int { names.indices.contains(selectedID) ? selectedID : 0 }
   var columns: [Int] { names.indices.filter { visibility & (1 << $0) != 0 } }
   var sources: [String] {
-    selected == 0 ? ["all", "shared", "personal", "builtin"] : ["all", "shared", "personal"]
+    var values = ["all", "shared", "personal"]
+    for source in ["builtin", "plugin", "sync", "preset"] {
+      if rows.contains(where: { $0.owner == selected && $0.origin == source }) {
+        values.append(source)
+      }
+    }
+    return values
   }
-  let labels = ["all": "全部", "shared": "共享", "personal": "个人", "builtin": "内置"]
+  let labels = [
+    "all": "本机", "shared": "共享", "personal": "个人", "builtin": "内置", "plugin": "插件", "sync": "同步",
+    "preset": "内置预设",
+  ]
+  var localPathForScope: String {
+    if scope == "all" || scope == "personal" { return localPath }
+    if scope == "shared" { return "~/.agents/skills" }
+    if scope == "preset" { return selected == 1 ? "按名称写入 config.toml" : "按名称写入 settings.json" }
+    let local = rows.filter { $0.owner == selected && $0.origin == scope }
+    if scope == "plugin" {
+      return "插件来源 · " + Set(local.compactMap(\.source)).sorted().joined(separator: "、")
+    }
+    if let item = local.first {
+      let path =
+        item.path.hasSuffix(".asar")
+        ? item.path
+        : URL(fileURLWithPath: item.path).deletingLastPathComponent().deletingLastPathComponent()
+          .path
+      return (path as NSString).abbreviatingWithTildeInPath
+    }
+    return localPath
+  }
   var localPath: String {
     let defaults = [
       "~/.codex/skills", "~/.kimi-code/skills", "~/.gemini/config/skills", "~/.dsh/skills",
@@ -294,12 +349,15 @@ struct Panel: View {
       ? (roots[selected] as NSString).abbreviatingWithTildeInPath : defaults[selected]
   }
   var paths: [String: String] {
-    ["shared": "~/.agents/skills", "personal": localPath, "builtin": localPath + "/.system"]
+    [
+      "shared": "~/.agents/skills", "personal": localPath, "builtin": "随应用提供的本地技能",
+      "plugin": "插件提供的技能", "sync": "账号同步副本", "preset": "文档列出的内置技能，未验证本机可用性",
+    ]
   }
   func belongs(_ row: Entry) -> Bool { row.owner == -1 || row.owner == selected }
-  var countOn: Int {
-    rows.filter { belongs($0) && $0.enabled[selected] && !locked($0, selected) }.count
-  }
+  var localRows: [Entry] { rows.filter { belongs($0) && $0.origin != "preset" } }
+  var controlRows: [Entry] { localRows.filter { !locked($0, selected) } }
+  var countOn: Int { controlRows.filter { $0.enabled[selected] }.count }
   var chooser: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("选择共享页显示的软件").font(.headline)
@@ -336,7 +394,11 @@ struct Panel: View {
       VStack(alignment: .leading, spacing: 3) {
         Text("技能开关").font(.title2.bold())
         if individual {
-          Text("已启用 \(countOn) / \(rows.filter(belongs).count)").font(.callout.monospacedDigit())
+          Text(
+            "已启用 \(countOn) / \(controlRows.count)"
+              + (controlRows.count < localRows.count
+                ? " · 只读 \(localRows.count-controlRows.count)" : "")
+          ).font(.callout.monospacedDigit())
             .foregroundStyle(.secondary)
         } else {
           Text("共享技能 · \(rows.filter{$0.origin == "shared"}.count)").font(.callout).foregroundStyle(
@@ -378,12 +440,18 @@ struct Panel: View {
       if individual {
         HStack(spacing: 8) {
           Image(systemName: "folder").foregroundStyle(.secondary)
-          Text(localPath).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            .lineLimit(1).truncationMode(.middle)
+          Text(localPathForScope).font(.system(.callout, design: .monospaced)).textSelection(
+            .enabled
+          )
+          .lineLimit(1).truncationMode(.middle)
           Spacer()
           Text("保存后请重启 " + full[selected]).foregroundStyle(.secondary)
         }
-        if selected == 5 {
+        if scope == "preset" {
+          Text("预设来自官方文档，不计入本机数量。按名称设置，实际可用性取决于客户端版本和功能开关。").foregroundStyle(.secondary)
+        } else if selected == 4 {
+          Text("同一 ZCode 插件的技能和工具会一起启停，保存前会列出插件。批量切换插件请打开「插件」并清空搜索。").foregroundStyle(.secondary)
+        } else if selected == 5 {
           HStack {
             Text("开关仅管理本机 Claude Code。聊天和 Cowork 请导出 ZIP 后在账号中上传。").foregroundStyle(.secondary)
             Spacer()
@@ -394,7 +462,7 @@ struct Panel: View {
         } else {
           Text(
             selected == 3
-              ? "共享技能通过 DeepSeek 专属目录的同名禁用文件控制。停用个人技能需确认移动。"
+              ? "共享和内置技能通过个人目录的同名禁用文件控制。内置技能是否加载取决于当前运行配置。"
               : selected == 2
                 ? "按文件夹名排除技能，Antigravity 在其他位置的同名技能也可能受影响。"
                 : "通过软件配置管理开关，保留技能原文件。实际可用技能以当前客户端为准。"
@@ -414,10 +482,12 @@ struct Panel: View {
     HStack(spacing: 8) {
       Picker("技能来源", selection: $scope) {
         ForEach(sources, id: \.self) { source in
-          let n = rows.filter { belongs($0) && (source == "all" || $0.origin == source) }.count
+          let n =
+            source == "all"
+            ? localRows.count : rows.filter { belongs($0) && $0.origin == source }.count
           Text("\(labels[source]!)  \(n)").tag(source).help(paths[source] ?? "显示所有来源")
         }
-      }.labelsHidden().pickerStyle(.segmented).frame(width: 350)
+      }.labelsHidden().pickerStyle(.segmented).frame(width: max(330, CGFloat(sources.count) * 80))
       Spacer()
       TextField("搜索名称或中文说明", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 275)
       Menu {
@@ -425,7 +495,7 @@ struct Panel: View {
         Button("关闭筛选结果") { setVisible(false) }
       } label: {
         Text("批量设置")
-      }.fixedSize().disabled(!rows.contains(where: matches))
+      }.fixedSize().disabled(!rows.contains(where: batchable))
     }
   }
   var nativeHeader: some View {
@@ -434,7 +504,7 @@ struct Panel: View {
       if selected == 5 { Text("导出").frame(width: 56) }
       Text("来源").frame(width: 68)
       Text("目录").frame(width: 44)
-      Text("启用").frame(width: 60)
+      Text(scope == "preset" ? "允许" : "启用").frame(width: 60)
     }.font(.callout.weight(.semibold)).foregroundStyle(.secondary)
       .padding(.horizontal, 17).padding(.vertical, 9).background(.primary.opacity(0.045))
   }
@@ -459,6 +529,10 @@ struct Panel: View {
                 Text(row.name).font(.system(.caption, design: .monospaced)).lineLimit(1)
                   .foregroundStyle(.secondary)
               }
+              if let source = row.source, row.origin != "preset" {
+                Text(source).font(.caption).lineLimit(1).foregroundStyle(.secondary).help(
+                  row.group ?? source)
+              }
               if initial[row.id] != row.enabled {
                 Text("待保存").font(.caption).foregroundStyle(.orange)
               }
@@ -474,7 +548,9 @@ struct Panel: View {
             }.buttonStyle(.plain).foregroundStyle(.secondary).help(brief(row) + "\n点击编辑中文说明")
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
-        if selected == 5 {
+        if selected == 5 && row.source != nil {
+          Color.clear.frame(width: 56, height: 1)
+        } else if selected == 5 {
           Button {
             exportZip(row)
           } label: {
@@ -488,23 +564,28 @@ struct Panel: View {
             color.opacity(0.11), in: Capsule()
           )
           .frame(width: 68).help(row.path)
-        Button {
-          NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.path)])
-        } label: {
-          Image(systemName: "folder").foregroundStyle(.secondary)
-        }.buttonStyle(.plain).frame(width: 44).help(row.path).accessibilityLabel(
-          "显示 " + row.name + " 的位置")
-        Toggle(
-          full[selected] + " · " + row.name,
-          isOn: Binding(
-            get: { row.enabled[selected] },
-            set: { v in
-              if let j = rows.firstIndex(where: { $0.id == row.id }) {
-                rows[j].enabled[selected] = v
-              }
-            })
-        ).labelsHidden().toggleStyle(.switch).tint(.teal).frame(width: 60).disabled(
-          locked(row, selected))
+        if row.path.isEmpty {
+          Image(systemName: "slider.horizontal.3").foregroundStyle(.secondary).frame(width: 44)
+            .help("按名称配置，没有本地技能文件")
+        } else {
+          Button {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.path)])
+          } label: {
+            Image(systemName: "folder").foregroundStyle(.secondary)
+          }.buttonStyle(.plain).frame(width: 44).help(row.path).accessibilityLabel(
+            "显示 " + row.name + " 的位置")
+        }
+        if locked(row, selected) {
+          Text("只读").font(.caption).foregroundStyle(.secondary).frame(width: 60).help(
+            reason(row, selected))
+        } else {
+          Toggle(
+            full[selected] + " · " + row.name,
+            isOn: Binding(get: { row.enabled[selected] }, set: { change(row, to: $0) })
+          )
+          .labelsHidden().toggleStyle(.switch).tint(.teal).frame(width: 60)
+          .help(row.group.map { "同时切换整个插件 " + $0 } ?? row.name)
+        }
       }
       if !row.issue.isEmpty { Text(row.issue).font(.caption).foregroundStyle(.orange) }
       if row.issue.isEmpty && locked(row, selected) {
@@ -594,7 +675,7 @@ struct Panel: View {
           ).foregroundStyle(.secondary)
         }
       }
-    }.background(Color(nsColor: .controlBackgroundColor))
+    }.id("\(individual)-\(selected)-\(scope)").background(Color(nsColor: .controlBackgroundColor))
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.1)))
   }
@@ -617,8 +698,10 @@ struct Panel: View {
         restoreIDs.removeAll()
         for i in rows.indices { if let value = initial[rows[i].id] { rows[i].enabled = value } }
       }.disabled(changes.isEmpty)
-      Button("保存") { if moving.isEmpty { reload(save: true) } else { confirming = true } }
-        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(changes.isEmpty)
+      Button("保存") {
+        if moving.isEmpty && pluginChanges.isEmpty { reload(save: true) } else { confirming = true }
+      }
+      .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(changes.isEmpty)
     }
   }
   var body: some View {
@@ -656,9 +739,9 @@ struct Panel: View {
         UserDefaults.standard.set(notes, forKey: "skillNotes.zh")
       }
     }
-    .alert("确认调整技能目录？", isPresented: $confirming) {
+    .alert(pluginChanges.isEmpty ? "确认调整技能目录？" : "确认更改 ZCode 插件？", isPresented: $confirming) {
       Button("取消", role: .cancel) {}
-      Button("移动并保存") { reload(save: true) }
+      Button("确认并保存") { reload(save: true) }
     } message: {
       Text(moveText)
     }

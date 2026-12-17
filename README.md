@@ -43,7 +43,7 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 
 ## 使用
 
-1. 在**技能管理**里选择软件，按共享、个人或内置来源筛选。搜索支持中文用途和技能原名。点击文件夹图标可在 Finder 中定位文件。
+1. 在**技能管理**里选择软件，按共享、个人、内置、插件或同步来源筛选。搜索支持中文用途和技能原名。点击文件夹图标可在 Finder 中定位文件。
 2. 在**软件共享**里点击**选择软件**，勾选需要展示的列。隐藏列不会停用技能，批量操作只作用于已显示、符合搜索条件的条目。
 3. 调整开关后点击**保存**。需要移动技能时先核对确认框。未保存的开关更改可撤销，保存后请重启相应软件。
 4. 点击中文说明可编辑本机备注。英文说明可借助 macOS 26 已安装的本地语言包翻译。备注和列偏好单独保存，不修改原始 `SKILL.md`。
@@ -63,6 +63,16 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 
 启动应用时可读取 `CODEX_HOME`、`KIMI_CODE_HOME`、`DSH_HOME` 和 `CLAUDE_CONFIG_DIR`。列表反映本地文件与受支持的配置。项目级规则、插件、组织策略和客户端版本仍可能影响实际加载结果。
 
+### 技能管理中的其他来源（3.3.0 起）
+
+「本机」只汇总实际扫描到的文件和程序包条目。只读项单独计数。「内置预设」是根据官方文档整理的常用名称，适合提前设置允许或禁用规则，不代表客户端已安装该技能。按名称的规则可能影响其他项目的同名技能。
+
+- [Kimi Code](https://www.kimi.com/code/docs/kimi-code-cli/customization/skills.html) 支持 `extra_skill_dirs` 的绝对路径和以 `~/` 开头的路径，以及 `plugins/managed` 中插件清单声明的技能。相对项目路径不属于全局扫描范围。[内置预设](https://www.kimi.com/code/docs/kimi-code-cli/reference/slash-commands.html) 按名称写入 TOML。
+- [Antigravity](https://antigravity.google/docs/customization-discovery/) 扫描 `~/.gemini/antigravity/builtin/` 的技能和 `~/.gemini/config/plugins/` 中的插件技能。旧版 CLI 的两个高优先级技能目录只读展示。排除规则可能匹配不同来源的同名文件夹。
+- DeepSeek Harness 读取本机桌面应用包中的预设技能、Office 和性能检查技能，以及 `DSH_BUNDLED_SKILL_DIR`。显示程序包内的文件不代表当前配置一定加载了它们。运行时优先级更高的性能检查技能只读展示。
+- [ZCode](https://zcode.z.ai/cn/docs/skill) 读取官方插件清单、已安装插件记录和本地插件目录。默认状态参考 4.2.1，用户设置优先。插件技能随整个插件一起启停，可能连带启用其工具和脚本。保存前会列出受影响的插件。「本机」批量操作跳过插件。要批量调整插件，请切到「插件」并清空搜索。
+- [Claude Code](https://code.claude.com/docs/en/skills) 支持用户级插件、个人命令和常用内置技能预设。账号同步目录中的副本只读展示，请在账号端管理。插件技能按带插件前缀的名称写入 `skillOverrides`。
+
 ### 共享技能如何停用
 
 开关不会移走 `~/.agents/skills/` 中的技能，也不会写入共享的 `SKILL.md`。其他只扫描此目录的软件仍能发现原文件。项目、插件和远程主机中的副本可能有自己的优先级。
@@ -81,7 +91,7 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 
 ## 开发与测试
 
-`Sources/SkillSwitch.swift` 实现管理界面，`Resources/settings.py` 负责扫描、配置写入、链接和导出，`Scripts/Icon.swift` 生成应用图标。
+`Sources/SkillSwitch.swift` 实现管理界面，`Resources/catalog.py` 负责各软件的附加技能来源，`Resources/settings.py` 负责扫描、配置写入、链接和导出，`Scripts/Icon.swift` 生成应用图标。
 
 构建完成后可单独运行测试。
 

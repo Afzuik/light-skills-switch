@@ -16,7 +16,7 @@ mkdir -p "$res/vendor/yaml" "$app/Contents/MacOS"
 "$python_bin" -m pip install --disable-pip-version-check --target "$stage/deps" --no-compile --no-deps -r requirements.txt
 cp "$stage/deps/yaml/"*.py "$res/vendor/yaml/"
 cp Resources/PyYAML-LICENSE "$res/vendor/"
-cp Resources/settings.py "$res/"
+cp Resources/settings.py Resources/catalog.py "$res/"
 cp Resources/Info.plist "$app/Contents/"
 plutil -insert SkillSwitchPython -string "$python_bin" "$app/Contents/Info.plist"
 xcrun swift Scripts/Icon.swift

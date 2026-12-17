@@ -21,6 +21,9 @@ def rules(data):
 sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
 import yaml  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import catalog  # noqa: E402
+
 
 def metadata(text):
     try:
@@ -252,7 +255,7 @@ def archive(row, destination):
     return {"exported": True}
 
 
-def scan(root, flat=False):
+def scan(root, flat=False, single=False):
     found = {}
 
     def visit(folder, parents):
@@ -260,7 +263,7 @@ def scan(root, flat=False):
         if target in parents:
             return
         md = folder / "SKILL.md"
-        if folder != root and md.is_file():
+        if (single or folder != root) and md.is_file():
             with md.open("rb") as f:
                 content = (
                     f.read(16384)
@@ -278,7 +281,7 @@ def scan(root, flat=False):
             found[str(folder)] = dict(
                 path=path,
                 name=name,
-                folder=str(folder.relative_to(root)),
+                folder=folder.name if single else str(folder.relative_to(root)),
                 **descriptions(folder, content),
             )
             return
@@ -336,7 +339,8 @@ def block(states):
     for path, value in sorted(states.items()):
         out += [
             "[[skills.config]]",
-            "path = " + json.dumps(path, ensure_ascii=False),
+            ("name = " if path.startswith("name:") else "path = ")
+            + json.dumps(path.removeprefix("name:"), ensure_ascii=False),
             "enabled = " + str(value).lower(),
         ]
     return "\n".join(out + [END, ""])
@@ -355,7 +359,10 @@ def update(raw, changes):
         if not end or not prefix.endswith(("\n", "\r")) and prefix:
             raise ValueError("无法安全识别开关区块。")
         segment = BEGIN + inside + END + "\n"
-        options = {r["path"]: r["enabled"] for r in rules(tomllib.loads(segment))}
+        options = {
+            (r["path"] if "path" in r else "name:" + r["name"]): r["enabled"]
+            for r in rules(tomllib.loads(segment))
+        }
         if block(options) != segment or (after and not after.startswith("\n")):
             raise ValueError("开关区块曾被手动编辑，请先核对 config.toml。")
         base = prefix + after.removeprefix("\n")
@@ -374,7 +381,8 @@ def update(raw, changes):
 
 # The order matches the columns in the app.
 class Switches:
-    def __init__(self, home):
+    def __init__(self, home, presets=False):
+        self.presets = presets
         self.home = home
         self.shared = home / ".agents/skills"
         self.library = home / ".agents/skill-switch/library"
@@ -401,7 +409,15 @@ class Switches:
     def allowed(self, index, row, path, alt=None):
         enabled = True
         for rule in rules(self.conf[index]):
-            if rule.get("name") == row["name"] or rule.get("path") in (
+            if (
+                str(rule.get("name", "")).casefold()
+                in {
+                    row["name"].casefold(),
+                    row.get("qualifiedName", row["name"]).casefold(),
+                }
+                if index == 1
+                else rule.get("name") == row["name"]
+            ) or rule.get("path") in (
                 str(path),
                 str(alt or path),
             ):
@@ -450,7 +466,21 @@ class Switches:
 
     def snapshot(self):
         self.raw = [read_config(p) for p in self.cfg]
-        self.conf = [load(b) for b in self.raw]
+        self.conf = []
+        broken = []
+        for i, data in enumerate(self.raw):
+            try:
+                cfg = load(data)
+                options = rules(cfg)
+                if not isinstance(options, list) or not all(
+                    isinstance(rule, dict) and type(rule.get("enabled")) is bool
+                    for rule in options
+                ):
+                    raise ValueError()
+            except (AttributeError, ValueError, RecursionError):
+                broken.append(i)
+                cfg = {}
+            self.conf.append(cfg)
         raw = read_config(self.claude)
         self.claudeRaw = raw
         self.settings = read_object(raw)
@@ -547,6 +577,12 @@ class Switches:
         seen_shared = {r["path"] for r in rows}
         for row in rows:
             row.update(origin="shared", owner=-1, parked=False)
+        extra = catalog.additional(
+            self, scan, descriptions, metadata, mask_data, is_mask
+        )
+        for item in extra:
+            if item["owner"] == DSH and not item["enabled"][DSH] and not item["issue"]:
+                masks.add(str(self.roots[DSH] / item["name"]))
         for owner, personal in enumerate(self.roots):
             seen = set(seen_shared)
             roots = [("personal", personal, False)]
@@ -624,17 +660,43 @@ class Switches:
                             title=row["title"] or title, brief=row["brief"] or brief
                         )
                     rows.append(row)
+        all_names = {
+            (r["owner"], r["name"].casefold())
+            for r in rows + extra
+            if r["origin"] not in ("preset", "builtin", "sync") and not r["parked"]
+        }
+        sources = {(r["owner"], r["path"]) for r in rows}
+        for r in extra:
+            owner = r["owner"]
+            name = r["name"].casefold()
+            identity = (
+                owner,
+                r["id"] if not r["path"] or r["path"].endswith(".asar") else r["path"],
+            )
+            if identity in sources or (
+                r["path"] in seen_shared and r["origin"] != "preset"
+            ):
+                continue
+            sources.add(identity)
+            if (owner, name) in all_names or (-1, name) in all_names:
+                if r["origin"] == "preset":
+                    continue
+                if r["origin"] == "builtin":
+                    r["issue"] = "有同名共享或个人技能，优先管理对应的本地条目。"
+            rows.append(r)
         for i in (DSH, ZCODE):
             names = {
                 r["name"].casefold()
                 for r in rows
-                if r["owner"] == i and not r["parked"]
+                if r["owner"] == i and r["origin"] == "personal" and not r["parked"]
             }
             for r in rows:
                 if r["owner"] == -1 and r["name"].casefold() in names:
                     r["problems"][i] = "该软件已有同名个人技能，请先处理重名。"
         claude_names = Counter(
-            r["name"].casefold() for r in rows if r["owner"] == CLAUDE
+            r["name"].casefold()
+            for r in rows
+            if r["owner"] == CLAUDE and r["origin"] != "sync"
         )
         for r in rows:
             if r["owner"] not in (-1, CLAUDE):
@@ -652,10 +714,19 @@ class Switches:
                 1 if r["owner"] == CLAUDE else 0
             ):
                 r["claudeIssue"] = "Claude 中另有同名个人技能，请先处理重名。"
+        for r in rows:
+            for owner in broken:
+                if r["owner"] in (-1, owner):
+                    r["problems"][owner] = "无法读取技能开关配置，请检查 " + str(
+                        self.cfg[owner]
+                    )
         rows.sort(
             key=lambda r: (
                 r["owner"],
-                ["shared", "personal", "builtin"].index(r["origin"]),
+                ["shared", "personal", "builtin", "plugin", "sync", "preset"].index(
+                    r["origin"]
+                ),
+                r.get("source", "").casefold(),
                 r["folder"].casefold(),
             )
         )
@@ -714,8 +785,40 @@ class Switches:
                     raise ValueError("专属技能只能由所属软件管理。")
                 if bits[owner] == row["enabled"][owner]:
                     continue
-                if owner == CLAUDE:
+                if row.get("group"):
+                    group = row["group"]
+                    if owner != ZCODE or req.get("allowPlugins") is not True:
+                        raise ValueError("请先确认 ZCode 插件开关。")
+                    if any(
+                        changes.get(r["id"], r["enabled"])[ZCODE] != bits[ZCODE]
+                        for r in byid.values()
+                        if r.get("group") == group
+                    ):
+                        raise ValueError("同一 ZCode 插件的技能必须一同启停。")
+                    self.native[ZCODE].setdefault("plugins", {}).setdefault(
+                        "enabledPlugins", {}
+                    )[group] = bits[owner]
+                    native_changes.add(ZCODE)
+                elif owner == DSH and row["origin"] == "builtin":
+                    root = self.roots[owner]
+                    checkdir(root)
+                    if (
+                        self.roots.count(root) != 1
+                        or root in (self.shared, self.library)
+                        or self.shared in root.parents
+                    ):
+                        raise ValueError("DeepSeek 目录重叠，未写入。")
+                    actions.append(
+                        (
+                            "unmask" if bits[owner] else "mask",
+                            root / row["name"],
+                            mask_data(row["name"]),
+                        )
+                    )
+                elif owner == CLAUDE:
                     claudeEdits[row["name"]] = "on" if bits[owner] else "off"
+                elif owner == 1 and row["origin"] == "preset":
+                    edits[owner]["name:" + row["name"]] = bits[owner]
                 elif owner < 2:
                     for path in {row["entry"], row["path"]}:
                         edits[owner][path] = bits[owner]
@@ -861,9 +964,9 @@ class Switches:
                     move(a, b)
                     rollback.callback(move, b, a)
             result = self.snapshot()
-            after = {(r["owner"], r["origin"], r["folder"]): r for r in result["items"]}
+            after = {r["id"]: r for r in result["items"]}
             for k, bits in changes.items():
-                r = after[byid[k]["owner"], byid[k]["origin"], byid[k]["folder"]]
+                r = after["S/" + byid[k]["folder"] if byid[k]["split"] else k]
                 if r["enabled"] != bits or r["issue"]:
                     raise ValueError("保存后核验失败，已请求回滚。")
             rollback.pop_all()
@@ -922,15 +1025,18 @@ def write(p, data, expected=None):
 
 if __name__ == "__main__":
     try:
-        tool = Switches(Path.home())
         req = json.load(sys.stdin)
+        tool = Switches(Path.home(), presets=req.get("presets") is True)
         if req.get("exportID"):
             snap = tool.snapshot()
             row = next(
                 (
                     x
                     for x in snap["items"]
-                    if x["id"] == req["exportID"] and x["owner"] in (-1, CLAUDE)
+                    if x["id"] == req["exportID"]
+                    and x["owner"] in (-1, CLAUDE)
+                    and x["origin"] in ("shared", "personal")
+                    and not x.get("source")
                 ),
                 None,
             )

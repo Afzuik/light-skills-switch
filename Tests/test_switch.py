@@ -31,6 +31,7 @@ class SwitchTest(unittest.TestCase):
                     "KIMI_CODE_HOME",
                     "CLAUDE_CONFIG_DIR",
                     "DSH_HOME",
+                    "DSH_BUNDLED_SKILL_DIR",
                 )
             },
         )
@@ -111,13 +112,172 @@ class SwitchTest(unittest.TestCase):
                 self.assertTrue(Path(row["path"]).is_file())
                 self.assertEqual(row["parked"], not value and row["owner"] == 3)
 
+    def change(self, ids, value, plugins=False):
+        snap = self.tool.snapshot()
+        changes = {}
+        for row in snap["items"]:
+            if row["id"] in ids:
+                flags = row["enabled"].copy()
+                flags[row["owner"]] = value
+                changes[row["id"]] = flags
+        self.assertEqual(set(changes), set(ids))
+        return self.tool.save(
+            dict(stamp=snap["stamp"], changes=changes, allowPlugins=plugins)
+        )
+
+    def test_zcode_plugin_group(self):
+        base = self.home / ".zcode/cli/plugins"
+        market = "zcode-plugins-official"
+        root = base / "cache" / market / "pdf"
+        for version in ("0.2.1", "0.2.11"):
+            plugin = root / version
+            (plugin / ".zcode-plugin").mkdir(parents=True)
+            (plugin / ".zcode-plugin/plugin.json").write_text(
+                '{"name":"pdf","skills":"./skills"}'
+            )
+            parent = self.skill(plugin / "skills", "read")
+            self.skill(parent / "examples", "not-a-skill")
+            self.skill(plugin / "skills", "write")
+        index = base / "marketplaces" / market
+        index.mkdir(parents=True)
+        (index / "marketplace.json").write_text(
+            '{"plugins":[{"name":"pdf","version":"0.2.11"}]}'
+        )
+        config = self.tool.manifests[4]
+        config.write_text(
+            '{"mcp":{"keep":true},"plugins":{"enabledPlugins":{"other":false}}}'
+        )
+        rows = self.tool.snapshot()["items"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("/0.2.11/" in r["path"] and r["enabled"][4] for r in rows))
+        ids = [r["id"] for r in rows]
+        with self.assertRaises(ValueError):
+            self.change(ids, False)
+        with self.assertRaises(ValueError):
+            self.change(ids[:1], False, True)
+        result = self.change(ids, False, True)
+        self.assertTrue(all(not r["enabled"][4] for r in result["items"]))
+        data = json.loads(config.read_text())
+        self.assertEqual(
+            data["plugins"]["enabledPlugins"], {"other": False, "pdf@" + market: False}
+        )
+        self.assertTrue(data["mcp"]["keep"])
+        self.change(ids, True, True)
+
+    def test_antigravity_sources(self):
+        ag = self.home / ".gemini"
+        root = ag / "antigravity/builtin"
+        file = self.skill(root / "skills", "one") / "SKILL.md"
+        original = file.read_bytes()
+        self.skill(root / "contrib/skills", "one")
+        self.skill(ag / "skills", "legacy")
+        self.skill(ag / "config/plugins/demo/skills", "two")
+        rows = self.tool.snapshot()["items"]
+        self.assertEqual(len(rows), 3)
+        ids = [r["id"] for r in rows if r["origin"] != "personal"]
+        self.assertTrue(next(r for r in rows if r["name"] == "legacy")["issue"])
+        self.change(ids, False)
+        self.assertEqual(
+            set(json.loads((ag / "config/skills.json").read_text())["exclude"]),
+            {"one", "two"},
+        )
+        self.change(ids, True)
+        self.assertEqual(file.read_bytes(), original)
+
+    def test_kimi_managed_and_extra(self):
+        t = self.tool
+        home = t.roots[1].parent
+        plugin = home / "plugins/managed/demo"
+        self.skill(plugin / "custom", "example")
+        self.skill(self.home / "extra", "second")
+        (plugin / "kimi.plugin.json").write_text('{"id":"demo","skills":["./custom"]}')
+        t.cfg[1].write_text(
+            'extra_skill_dirs=["~/extra"]\n[[skills.config]]\nname="demo:example"\nenabled=false\n'
+        )
+        rows = t.snapshot()["items"]
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(next(r for r in rows if r["origin"] == "plugin")["enabled"][1])
+        self.change([r["id"] for r in rows], True)
+        self.change([r["id"] for r in rows], False)
+        self.assertTrue((plugin / "custom/example/SKILL.md").exists())
+
+    def test_claude_command_and_plugin(self):
+        t = self.tool
+        home = t.claude.parent
+        (home / "commands").mkdir(parents=True)
+        (home / "commands/hello.md").write_text("Say hello")
+        root = home / "plugins/cache/market/demo/1"
+        self.skill(root / "skills", "review")
+        (home / "plugins/installed_plugins.json").write_text(
+            json.dumps(
+                {
+                    "plugins": {
+                        "demo@market": [{"scope": "user", "installPath": str(root)}]
+                    }
+                }
+            )
+        )
+        rows = t.snapshot()["items"]
+        self.assertEqual(len(rows), 2)
+        self.change([r["id"] for r in rows], False)
+        self.assertEqual(
+            json.loads(t.claude.read_text())["skillOverrides"],
+            {"hello": "off", "demo:review": "off"},
+        )
+
+    def test_builtin_presets_separate(self):
+        t = self.tool
+        self.assertFalse(t.snapshot()["items"])
+        t.presets = True
+        rows = t.snapshot()["items"]
+        self.assertTrue(all(not r["path"] and r["origin"] == "preset" for r in rows))
+        ids = [r["id"] for r in rows if r["name"] in ("debug", "mcp-config")]
+        self.assertEqual(len(ids), 2)
+        self.change(ids, False)
+        self.assertEqual(
+            backend.rules(backend.load(t.cfg[1].read_bytes())),
+            [{"name": "mcp-config", "enabled": False}],
+        )
+        self.assertEqual(
+            json.loads(t.claude.read_text())["skillOverrides"], {"debug": "off"}
+        )
+        self.change(ids, True)
+        self.assertFalse(t.shared.exists())
+
+    def test_dsh_bundled(self):
+        t = self.tool
+        root = self.home / "Applications/DeepSeek Harness.app/Contents/Resources/skills"
+        source = self.skill(root, "alpha")
+        rows = t.snapshot()["items"]
+        ids = [rows[0]["id"]]
+        self.assertEqual(rows[0]["origin"], "builtin")
+        self.assertEqual(len(self.change(ids, False)["items"]), 1)
+        self.assertTrue(
+            backend.is_mask(t.roots[3] / "alpha", backend.mask_data("alpha"))
+        )
+        self.change(ids, True)
+        self.assertFalse((t.roots[3] / "alpha").exists())
+        self.assertTrue((source / "SKILL.md").exists())
+
+    def test_invalid_kimi_isolated(self):
+        t = self.tool
+        t.cfg[1].parent.mkdir(parents=True)
+        t.cfg[1].write_text("malformed TOML")
+        self.skill(t.shared, "demo")
+        row = t.snapshot()["items"][0]
+        self.assertTrue(row["problems"][1])
+        self.apply([True, True, True, True, False, False], False)
+        self.assertEqual(t.cfg[1].read_text(), "malformed TOML")
+
     def test_export(self):
         folder = self.skill(self.tool.roots[5], "local")
         self.skill(self.tool.roots[5] / "synced", "synced-example")
         (folder / ".env").write_text("test")
         (folder / "alias").symlink_to(folder / "helper.md")
         entries = self.tool.snapshot()["items"]
-        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["origin"], "sync")
+        self.assertTrue(entries[1]["issue"])
         out = self.home / "test.zip"
         backend.archive(entries[0], out)
         with zipfile.ZipFile(out) as f:
