@@ -27,7 +27,7 @@ xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -O2 \
     -I"$src/include/python3.14" Scripts/SkillBackend.c "$contents/Frameworks/libpython3.14.dylib" -o "$bin/SkillBackend"
 codesign --force --sign - "$bin/SkillBackend"
 for cpu in arm64 x86_64; do
-    xcrun swiftc -parse-as-library -D BUNDLED_PYTHON -O -target "$cpu-apple-macosx14.0" Sources/SkillSwitch.swift -o "$stage/$cpu"
+    xcrun swiftc -parse-as-library -D BUNDLED_PYTHON -O -target "$cpu-apple-macosx14.0" Sources/*.swift -o "$stage/$cpu"
 done
 lipo -create "$stage/arm64" "$stage/x86_64" -output "$bin/SkillSwitch"
 codesign --force --sign - "$app"

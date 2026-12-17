@@ -16,6 +16,14 @@
 
 本版采用本地签名，未使用 Apple Developer ID 签名，也未经过 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。请先核对下载来源和校验值，参考 [Apple 关于安全打开 App 的说明](https://support.apple.com/zh-cn/102445)。
 
+## 检查更新和后台运行
+
+从 3.4.0 开始，主窗口底部会显示当前版本。点击「检查更新」或使用菜单「技能开关 → 检查更新…」。应用只在你请求时访问本仓库的 [最新正式版](https://github.com/Afzuik/light-skills-switch/releases/latest)，无需登录 GitHub，不发送技能列表或个人配置。3.3.0 及更早版本需要先手动安装带更新功能的版本。
+
+- 如有新版，先保存或撤销未提交的技能更改，再点击「更新并重启」。应用会下载对应版本的校验文件与通用 DMG，验证发布者签名、SHA-256、应用标识、版本和本地代码签名。
+- 当前应用所在目录需要可写。安装程序先在同一卷准备完整副本，再交换新旧应用。系统报告无法启动新版本时，应用将尝试换回旧版。不会自动降级，也不会移动技能目录。
+- 点击主窗口左上角的红色关闭按钮，应用会保留当前窗口状态并在后台运行。点击 Dock 图标或选择「窗口 → 显示技能开关」可恢复窗口。按 ⌘Q 完全退出。
+
 ## 从源码构建
 
 需要 macOS 14 或更高版本、带 macOS 26 SDK 的 Xcode Command Line Tools，以及 Python 3.11 或更高版本和 pip。已在 Apple Silicon 上构建验证。
@@ -40,6 +48,14 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 ```
 
 通用版在 `build/universal/` 下生成，DMG 和 SHA-256 文件位于 `build/`。应用包含 CPython 许可声明和 PyYAML 许可声明。构建脚本使用本地签名，不执行公证或发布。
+
+### 维护者发布更新
+
+正式发布时运行 `./Scripts/dmg.sh --sign`。安装包版本取自应用的 Info.plist。脚本调用 `Scripts/SignRelease.swift`，用当前 macOS 登录钥匙串中的 Ed25519 私钥签署包含 SHA-256 和 DMG 文件名的校验行。签名附在校验文件的注释行中，可照常使用 `shasum -a 256 -c`。应用只内置 `Resources/UpdateKey.txt` 中的公钥。该签名用于应用内更新，不能替代 Apple 开发者签名或公证。
+
+1. 递增应用版本和构建号，构建、签署并测试通用 DMG。缺少匹配的私钥时，`--sign` 会报错。未签署更新的本地测试包只能手动安装。
+2. 在 GitHub 创建形如 `v3.4.0` 的正式版本草稿，将 `Light-Skills-Switch-3.4.0-universal.dmg` 与对应的 `.dmg.sha256` 一起上传。确保版本号一致，确认附件完整后发布为 Latest。
+3. 发布密钥的钥匙串服务名是 `io.github.afzuik.light-skills-switch.updates`，账号是 `Ed25519-v1`。私钥仅保存在签名机本地。请妥善保管，已有用户不会自动信任替换后的公钥。仅为独立分支初始化新密钥时，可编译该签名工具并使用 `--init` 取得公钥，同时调整仓库地址和钥匙串服务名。
 
 ## 使用
 
@@ -97,6 +113,10 @@ python3 Tests/test_packaged.py "build/universal/技能开关.app"
 
 ```bash
 python3 -IB Tests/test_switch.py
+xcrun swiftc -parse-as-library Sources/ReleaseUpdate.swift Tests/CheckUpdates.swift -o build/CheckUpdates
+build/CheckUpdates
+# 可选，在临时目录验证已签署的发布包和回滚
+build/CheckUpdates build/Light-Skills-Switch-3.4.0-universal.dmg 3.4.0
 ```
 
 测试使用临时目录，覆盖六款软件的 64 种开关组合、共享路径和内容保持不变、旧版目录恢复、同名个人技能隔离、异常配置保护、ZIP 导出、保存失败回滚和过期配置保护。测试不需要登录任何 AI 服务，也不验证各客户端的实际加载行为。

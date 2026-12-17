@@ -71,6 +71,7 @@ struct Panel: View {
   @State var saved = false
   @State var discard = false
   @State var busy = false
+  @State private var showingUpdate = false
   @State var restoreIDs: Set<String> = []
   var changes: [String: [Bool]] {
     Dictionary(
@@ -694,6 +695,14 @@ struct Panel: View {
         Text("已读取本机配置和目录").foregroundStyle(.secondary)
       }
       Spacer()
+      Text("v" + ReleaseVersion.installed).font(.callout.monospacedDigit()).foregroundStyle(
+        .secondary)
+      Button {
+        showingUpdate = true
+      } label: {
+        Label("检查更新", systemImage: "arrow.down.circle")
+      }.buttonStyle(.borderless).help("从 GitHub Releases 检查正式版本")
+      Divider().frame(height: 16).padding(.horizontal, 4)
       Button("撤销更改") {
         restoreIDs.removeAll()
         for i in rows.indices { if let value = initial[rows[i].id] { rows[i].enabled = value } }
@@ -727,9 +736,15 @@ struct Panel: View {
         if visibility == 31 { visibility = 63 }
         upgraded = true
       }
-      reload()
+      if stamp.isEmpty && !busy { reload() }
     }
     .task(id: stamp) { await translateLocal() }
+    .onReceive(NotificationCenter.default.publisher(for: .checkReleases)) { _ in
+      if !busy && editing == nil && !confirming && !discard && failure == nil {
+        showingUpdate = true
+      }
+    }
+    .sheet(isPresented: $showingUpdate) { UpdateSheet(unsaved: !changes.isEmpty) }
     .sheet(item: $editing) { row in
       NoteEditor(
         row: row, automatic: row.brief.isEmpty ? (translated[row.original] ?? "") : row.brief,
@@ -758,13 +773,78 @@ struct Panel: View {
     }
   }
 }
-class Delegate: NSObject, NSApplicationDelegate {
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+  weak var manager: NSWindow?
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    guard let manager else { return true }
+    showManager(manager)
+    return false
+  }
+  func showManager(_ window: NSWindow) {
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+  @objc func hideManager(_ sender: Any?) {
+    guard let manager, manager.attachedSheet == nil else { return }
+    manager.orderOut(nil)
+  }
+}
+
+// Retain the SwiftUI scene and its drafts. Do not replace SwiftUI's window delegate.
+private struct ManagerWindow: NSViewRepresentable {
+  let delegate: Delegate
+  final class View: NSView {
+    weak var owner: Delegate?
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      guard let window, let owner else { return }
+      owner.manager = window
+      let close = window.standardWindowButton(.closeButton)
+      close?.target = owner
+      close?.action = #selector(Delegate.hideManager(_:))
+    }
+  }
+  func makeNSView(context: Context) -> View {
+    let view = View()
+    view.owner = delegate
+    return view
+  }
+  func updateNSView(_ nsView: View, context: Context) {}
 }
 @main struct SkillSwitchApp: App {
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
+  init() {
+    // Earlier locally installed builds used a different preferences domain.
+    let prefs = UserDefaults.standard
+    guard Bundle.main.bundleIdentifier == "io.github.afzuik.light-skills-switch",
+      !prefs.bool(forKey: "importedLegacySettings"),
+      let old = prefs.persistentDomain(forName: "local.edy.codexskillswitch")
+    else { return }
+    for key in ["managerHarness", "sharedVisibleMask", "hasClaudeColumn", "skillNotes.zh"]
+    where prefs.object(forKey: key) == nil {
+      if let value = old[key] { prefs.set(value, forKey: key) }
+    }
+    prefs.set(true, forKey: "importedLegacySettings")
+  }
   var body: some Scene {
-    Window("技能开关", id: "harnessManager") { Panel() }.defaultSize(width: 963, height: 820)
+    Window("技能开关", id: "harnessManager") { Panel().background(ManagerWindow(delegate: delegate)) }
+      .defaultSize(width: 963, height: 820)
+      .commands {
+        CommandGroup(after: .windowArrangement) {
+          Button("显示技能开关") {
+            if let window = delegate.manager { delegate.showManager(window) }
+          }
+        }
+        CommandGroup(after: .appInfo) {
+          Button("检查更新…") {
+            if let window = delegate.manager { delegate.showManager(window) }
+            NotificationCenter.default.post(name: .checkReleases, object: nil)
+          }
+        }
+      }
   }
 }
 struct NoteEditor: View {
