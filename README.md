@@ -1,0 +1,59 @@
+# Light Skills Switch · 轻量化技能开关
+
+一个用 SwiftUI 构建的 macOS 桌面工具，集中查看和开关六款 AI 编程助手的本地技能。可以按软件查看个人技能，也可以在同一张表中决定哪些软件能使用某个共享技能。
+
+## 快速开始
+
+需要 macOS 14 或更高版本、带 macOS 26 SDK 的 Xcode Command Line Tools，以及 Python 3.11 或更高版本和 pip。已在 Apple Silicon 上构建验证。
+
+```bash
+git clone https://github.com/Afzuik/light-skills-switch.git
+cd light-skills-switch
+./build.sh
+open "build/技能开关.app"
+```
+
+构建脚本会将固定版本的 PyYAML 安装到临时目录，打包所需的 Python 模块，生成应用图标，编译并做本地签名，最后运行测试。应用运行时仍需本机 Python。可用 `PYTHON=/path/to/python3 ./build.sh` 指定解释器。
+
+## 使用
+
+1. 在**技能管理**里选择软件，按共享、个人或内置来源筛选。搜索支持中文用途和技能原名。点击文件夹图标可在 Finder 中定位文件。
+2. 在**软件共享**里点击**选择软件**，勾选需要展示的列。隐藏列不会停用技能，批量操作只作用于已显示、符合搜索条件的条目。
+3. 调整开关后点击**保存**。需要移动技能时先核对确认框。未保存的开关更改可撤销，保存后请重启相应软件。
+4. 点击中文说明可编辑本机备注。英文说明可借助 macOS 26 已安装的本地语言包翻译。备注和列偏好单独保存，不修改原始 `SKILL.md`。
+
+## 扫描目录和开关行为
+
+共享目录为 `~/.agents/skills/`。建议每个技能使用独立的顶层目录，例如 `~/.agents/skills/example/SKILL.md`。
+
+| 软件 | 默认个人目录 | 个人技能的开关方式 |
+| --- | --- | --- |
+| Codex | `~/.codex/skills/` | 按路径写入 `config.toml`，同时识别 `.system/` |
+| Kimi Code | `~/.kimi-code/skills/` | 按路径写入 `config.toml` |
+| Antigravity | `~/.gemini/config/skills/` | 停用时移出扫描目录，启用时恢复 |
+| DeepSeek Harness | `~/.dsh/skills/` | 停用时移出扫描目录，启用时恢复 |
+| ZCode | `~/.zcode/skills/` | 停用时移出扫描目录，启用时恢复 |
+| Claude Code | `~/.claude/skills/` | 使用 `settings.json` 中按名称匹配的 `skillOverrides` |
+
+启动应用时可读取 `CODEX_HOME`、`KIMI_CODE_HOME`、`DSH_HOME` 和 `CLAUDE_CONFIG_DIR`。列表反映本地文件与受支持的配置。项目级规则、插件、组织策略和客户端版本仍可能影响实际加载结果。
+
+### 文件变更与恢复
+
+- 停用的个人技能会保存在 `~/.agents/skill-switch/disabled/<软件>/`。遇到同名文件时会提示冲突，防止覆盖。
+- 需要让 Antigravity、DeepSeek Harness 或 ZCode 中的部分软件看不到某个共享技能时，工具会在确认后把该技能移至 `~/.agents/skill-switch/library/`，并在需要的个人目录创建链接。只扫描共享目录的其他软件也会失去该技能。上述三款软件全部重新启用后，工具将技能移回原处。
+- Claude Code 首次启用共享技能时会建立本地链接。Claude 聊天和 Cowork 使用账号中的技能。可以从 Claude Code 管理页导出 ZIP，检查文件内容后手动上传。工具不会自动上传技能。
+- 写入非空配置前会在同目录保留最近一次 `.skill-switch.bak` 备份。保存前会复查扫描结果，防止应用覆盖外部更改。关闭技能不会撤销文件访问权或清除已有会话内容。
+
+## 开发与测试
+
+`Sources/SkillSwitch.swift` 实现管理界面，`Resources/settings.py` 负责扫描、配置写入、链接和导出，`Scripts/Icon.swift` 生成应用图标。
+
+构建完成后可单独运行测试。
+
+```bash
+python3 -IB Tests/test_switch.py
+```
+
+测试使用临时目录，覆盖六款软件的 64 种开关组合、同名个人技能隔离、ZIP 导出、保存失败回滚和过期配置保护。测试不需要登录任何 AI 服务，也不验证各客户端的实际加载行为。
+
+PyYAML 的许可声明见 [Resources/PyYAML-LICENSE](Resources/PyYAML-LICENSE)。

@@ -1,0 +1,699 @@
+import AppKit
+import NaturalLanguage
+import SwiftUI
+import Translation
+import UniformTypeIdentifiers
+
+struct Entry: Codable, Identifiable {
+  let path, name, folder, id, issue, title, brief, original, detail: String
+  let split: Bool
+  let origin: String
+  let claudeIssue, claudeMode: String?
+  let owner: Int
+  let parked: Bool
+  var noteKey: String { origin == "shared" ? folder : (owner == 0 ? "codex/" + id : id) }
+  var enabled: [Bool]
+}
+struct Snapshot: Decodable {
+  let items: [Entry]?
+  let roots: [String]?
+  let exported: Bool?
+  let stamp, error: String?
+}
+struct Message: Encodable {
+  let stamp: String
+  let changes: [String: [Bool]]?
+  let allowMove: Bool
+  var exportID: String? = nil
+  var destination: String? = nil
+}
+func backend(_ request: Message) throws -> Snapshot {
+  let task = Process()
+  let input = Pipe()
+  let output = Pipe()
+  let configured = Bundle.main.object(forInfoDictionaryKey: "SkillSwitchPython") as? String
+  let candidates = [configured, "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].compactMap {
+    $0
+  }
+  guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+  else {
+    throw CocoaError(.fileNoSuchFile)
+  }
+  task.executableURL = URL(fileURLWithPath: python)
+  task.arguments = [
+    "-I", "-B", Bundle.main.url(forResource: "settings", withExtension: "py")!.path,
+  ]
+  task.standardInput = input
+  task.standardOutput = output
+  let payload = try JSONEncoder().encode(request)
+  try task.run()
+  try input.fileHandleForWriting.write(contentsOf: payload)
+  try input.fileHandleForWriting.close()
+  let raw = output.fileHandleForReading.readDataToEndOfFile()
+  task.waitUntilExit()
+  return try JSONDecoder().decode(Snapshot.self, from: raw)
+}
+struct Panel: View {
+  @State var rows = [Entry]()
+  @State var initial = [String: [Bool]]()
+  @State var stamp = ""
+  @State var search = ""
+  @State var failure: String?
+  @State var saved = false
+  @State var discard = false
+  @State var busy = false
+  var changes: [String: [Bool]] {
+    Dictionary(
+      uniqueKeysWithValues: rows.filter { initial[$0.id] != $0.enabled }.map { ($0.id, $0.enabled) }
+    )
+  }
+  @State var confirming = false
+  @State var target = -1
+  let names = ["Codex", "Kimi Code", "Antigravity", "DeepSeek", "ZCode", "Claude"]
+  let full = ["Codex", "Kimi Code", "Antigravity", "DeepSeek Harness", "ZCode", "Claude Code"]
+  func locked(_ row: Entry, _ j: Int) -> Bool {
+    !row.issue.isEmpty || (j == 5 && row.claudeIssue != nil)
+  }
+  func exportZip(_ row: Entry) {
+    let picker = NSSavePanel()
+    picker.nameFieldStringValue = (row.folder as NSString).lastPathComponent + ".zip"
+    picker.allowedContentTypes = [.zip]
+    picker.title = "导出 Claude 技能"
+    picker.message = "仅在本机生成 ZIP。将包含技能说明及配套文件，上传前请检查内容。隐藏文件和符号链接会被跳过。"
+    guard picker.runModal() == .OK, let url = picker.url else { return }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let temp = dir.appendingPathComponent("export.zip")
+    let request = Message(
+      stamp: stamp, changes: nil, allowMove: false, exportID: row.id, destination: temp.path)
+    busy = true
+    Task {
+      defer {
+        busy = false
+        try? FileManager.default.removeItem(at: dir)
+      }
+      do {
+        try FileManager.default.createDirectory(
+          at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let result = try await Task.detached { try backend(request) }.value
+        guard result.exported == true else {
+          failure = result.error ?? "导出失败。"
+          return
+        }
+        try Data(contentsOf: temp).write(to: url, options: .atomic)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+      } catch { failure = "导出失败。" + error.localizedDescription }
+    }
+  }
+  var sharedMoves: [Entry] {
+    rows.filter {
+      $0.origin == "shared" && $0.issue.isEmpty && $0.split == $0.enabled[2..<5].allSatisfy({ $0 })
+    }
+  }
+  var localMoves: [Entry] {
+    rows.filter {
+      $0.owner >= 2 && $0.owner < 5 && $0.issue.isEmpty && initial[$0.id] != $0.enabled
+    }
+  }
+  var moving: [Entry] { sharedMoves + localMoves }
+  var moveText: String {
+    let out = sharedMoves.filter { !$0.split }.map(\.folder)
+    let back = sharedMoves.filter { $0.split }.map(\.folder)
+    var lines = [String]()
+    if !localMoves.isEmpty {
+      lines.append("个人技能停用后保存在 ~/.agents/skill-switch/disabled/ 下各软件的独立目录，重新启用时原位恢复。")
+      for row in localMoves.prefix(8) {
+        lines.append(full[row.owner] + " · " + (row.parked ? "恢复 " : "停用 ") + row.folder)
+      }
+      if localMoves.count > 8 { lines.append("另有 " + String(localMoves.count - 8) + " 项。") }
+    }
+    if !out.isEmpty {
+      lines.append(
+        "移至 ~/.agents/skill-switch/library/ 的技能共 " + String(out.count) + " 个，包含 "
+          + out.prefix(5).joined(separator: "、") + "。")
+      lines.append("应用会给启用的软件创建专属目录链接。其他只读取 ~/.agents/skills 的工具将无法发现这些技能，原路径也会改变。")
+    }
+    if !back.isEmpty {
+      lines.append(
+        "恢复到 ~/.agents/skills/ 的技能共 " + String(back.count) + " 个，包含 "
+          + back.prefix(5).joined(separator: "、") + "。恢复后，其他读取共享目录的工具也能看到它们。")
+    }
+    return lines.joined(separator: "\n\n")
+  }
+  @State var editing: Entry?
+  @State var notes =
+    UserDefaults.standard.dictionary(forKey: "skillNotes.zh") as? [String: String] ?? [:]
+  @State var translated: [String: String] = [:]
+  func brief(_ row: Entry) -> String {
+    if let note = notes[row.noteKey] { return note }
+    if !row.brief.isEmpty { return row.brief }
+    if let text = translated[row.original] { return text }
+    return "暂无中文说明，点击添加"
+  }
+  func translateLocal() async {
+    if #available(macOS 26.0, *) {
+      let queue = rows.filter {
+        $0.brief.isEmpty && !$0.original.isEmpty && notes[$0.noteKey] == nil
+      }
+      guard !queue.isEmpty else { return }
+      let source = Locale.Language(identifier: "en")
+      let target = Locale.Language(identifier: "zh-Hans")
+      guard await LanguageAvailability().status(from: source, to: target) == .installed else {
+        return
+      }
+      let session = TranslationSession(installedSource: source, target: target)
+      for row in queue where translated[row.original] == nil {
+        if Task.isCancelled { return }
+        if NLLanguageRecognizer.dominantLanguage(for: row.original) == .english,
+          let result = try? await session.translate(row.original)
+        {
+          translated[row.original] = result.targetText
+        }
+      }
+    }
+  }
+  func intro(_ row: Entry) -> some View {
+    let desc = brief(row)
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 7) {
+        Text(row.title.isEmpty ? row.name : row.title).font(.headline).lineLimit(1).truncationMode(
+          .middle)
+        if !row.title.isEmpty {
+          Text(row.name).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+        }
+      }
+      Button {
+        editing = row
+      } label: {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+          Text(desc).font(.callout).multilineTextAlignment(.leading).lineLimit(3).lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+          Image(systemName: "square.and.pencil").foregroundStyle(.teal).font(.caption)
+        }
+      }.buttonStyle(.plain).help(desc + "\n点击查看原文或编辑中文说明")
+      HStack(spacing: 8) {
+        Text(row.split ? "独立分配" : "共享目录").foregroundStyle(.secondary)
+        if notes[row.noteKey] != nil {
+          Text("自定义").foregroundStyle(.teal)
+        } else if row.brief.isEmpty && translated[row.original] != nil {
+          Text("本机翻译").foregroundStyle(.secondary)
+        }
+        if initial[row.id] != row.enabled { Text("待保存").foregroundStyle(.orange) }
+        Button {
+          NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.path)])
+        } label: {
+          Image(systemName: "folder")
+        }.buttonStyle(.borderless).help(row.path)
+      }.font(.caption)
+    }.padding(.trailing, 12).frame(maxWidth: .infinity, alignment: .leading)
+  }
+  func matches(_ row: Entry) -> Bool {
+    if individual {
+      if !belongs(row) { return false }
+      if scope != "all" && row.origin != scope { return false }
+    } else if row.origin != "shared" {
+      return false
+    }
+    return search.isEmpty
+      || [row.name, row.folder, row.title, row.detail, row.original, brief(row)].contains {
+        $0.localizedCaseInsensitiveContains(search)
+      }
+  }
+  func setVisible(_ value: Bool) {
+    for i in rows.indices where matches(rows[i]) && rows[i].issue.isEmpty {
+      if individual {
+        if !locked(rows[i], selected) { rows[i].enabled[selected] = value }
+        continue
+      }
+      for j in columns where (target == -1 || target == j) && !locked(rows[i], j) {
+        rows[i].enabled[j] = value
+      }
+    }
+  }
+  func reload(save: Bool = false) {
+    let request = Message(
+      stamp: stamp, changes: save ? changes : nil, allowMove: save && !moving.isEmpty)
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        let data = try await Task.detached { try backend(request) }.value
+        guard let items = data.items, let version = data.stamp else {
+          failure = data.error ?? "未能读取技能配置。"
+          return
+        }
+        roots = data.roots ?? []
+        rows = items
+        stamp = version
+        initial = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.enabled) })
+        saved = save
+      } catch {
+        failure = "无法运行配置工具。请检查 Python 3.11 或更高版本是否可用，必要时重新构建。\n" + error.localizedDescription
+      }
+    }
+  }
+  let symbols = [
+    "session-handoff": "arrow.triangle.2.circlepath", "imagegen": "photo",
+    "create-statusline": "terminal", "match-settings-to-the-task": "slider.horizontal.3",
+    "openai-docs": "book", "review-agent": "text.magnifyingglass", "skill-creator": "hammer",
+    "skill-installer": "arrow.down.to.line",
+  ]
+  @State var individual = true
+  @AppStorage("managerHarness") var selectedID = 0
+  @AppStorage("sharedVisibleMask") var visibility = 63
+  @AppStorage("hasClaudeColumn") var upgraded = false
+  @State var showChoices = false
+  @State var roots = [String]()
+  @State var scope = "all"
+  var selected: Int { names.indices.contains(selectedID) ? selectedID : 0 }
+  var columns: [Int] { names.indices.filter { visibility & (1 << $0) != 0 } }
+  var sources: [String] {
+    selected == 0 ? ["all", "shared", "personal", "builtin"] : ["all", "shared", "personal"]
+  }
+  let labels = ["all": "全部", "shared": "共享", "personal": "个人", "builtin": "内置"]
+  var localPath: String {
+    let defaults = [
+      "~/.codex/skills", "~/.kimi-code/skills", "~/.gemini/config/skills", "~/.dsh/skills",
+      "~/.zcode/skills", "~/.claude/skills",
+    ]
+    return roots.indices.contains(selected)
+      ? (roots[selected] as NSString).abbreviatingWithTildeInPath : defaults[selected]
+  }
+  var paths: [String: String] {
+    ["shared": "~/.agents/skills", "personal": localPath, "builtin": localPath + "/.system"]
+  }
+  func belongs(_ row: Entry) -> Bool { row.owner == -1 || row.owner == selected }
+  var countOn: Int { rows.filter { belongs($0) && $0.enabled[selected] && $0.issue.isEmpty }.count }
+  var chooser: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("选择共享页显示的软件").font(.headline)
+      ForEach(names.indices, id: \.self) { j in
+        Toggle(
+          full[j],
+          isOn: Binding(
+            get: { columns.contains(j) },
+            set: { flag in
+              if flag { visibility |= 1 << j } else { visibility &= ~(1 << j) }
+              if !columns.contains(target) { target = -1 }
+            })
+        ).toggleStyle(.checkbox)
+      }
+      Divider()
+      Text("隐藏列不会停用技能。批量操作仅作用于显示的软件。").font(.caption).foregroundStyle(.secondary).fixedSize(
+        horizontal: false, vertical: true)
+      HStack {
+        Button("全选") { visibility = 63 }
+        Button("清空") {
+          visibility = 0
+          target = -1
+        }
+        Spacer()
+        Button("完成") { showChoices = false }.buttonStyle(.borderedProminent)
+      }
+    }.padding(18).frame(width: 265)
+  }
+  var top: some View {
+    HStack(spacing: 12) {
+      Image(systemName: "switch.2").font(.system(size: 21, weight: .medium)).foregroundStyle(.white)
+        .frame(width: 42, height: 42).background(
+          Color.teal.gradient, in: RoundedRectangle(cornerRadius: 12))
+      VStack(alignment: .leading, spacing: 3) {
+        Text("技能开关").font(.title2.bold())
+        if individual {
+          Text("已启用 \(countOn) / \(rows.filter(belongs).count)").font(.callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+        } else {
+          Text("共享技能 · \(rows.filter{$0.origin == "shared"}.count)").font(.callout).foregroundStyle(
+            .secondary)
+        }
+      }
+      Spacer()
+      if individual {
+        Picker("选择 Harness", selection: $selectedID) {
+          ForEach(names.indices, id: \.self) { j in Text(full[j]).tag(j) }
+        }.labelsHidden().frame(width: 176).help("选择要管理的 Harness 软件")
+          .onChange(of: selectedID) { _, _ in
+            scope = "all"
+            search = ""
+          }
+      } else {
+        Button {
+          showChoices.toggle()
+        } label: {
+          Label("选择软件  \(columns.count) / \(names.count)", systemImage: "checklist")
+        }.popover(isPresented: $showChoices, arrowEdge: .bottom) { chooser }
+      }
+      Picker("管理视图", selection: $individual) {
+        Text("技能管理").tag(true)
+        Text("软件共享").tag(false)
+      }.labelsHidden().pickerStyle(.segmented).frame(width: 204).onChange(of: individual) { _, _ in
+        search = ""
+        scope = "all"
+      }
+      Button {
+        if changes.isEmpty { reload() } else { discard = true }
+      } label: {
+        Image(systemName: "arrow.clockwise")
+      }.help("重新扫描技能目录和配置")
+    }
+  }
+  var information: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      if individual {
+        HStack(spacing: 8) {
+          Image(systemName: "folder").foregroundStyle(.secondary)
+          Text(localPath).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+            .lineLimit(1).truncationMode(.middle)
+          Spacer()
+          Text("保存后请重启 " + full[selected]).foregroundStyle(.secondary)
+        }
+        if selected == 5 {
+          HStack {
+            Text("开关仅管理本机 Claude Code。聊天和 Cowork 请导出 ZIP 后在账号中上传。").foregroundStyle(.secondary)
+            Spacer()
+            Link(
+              "管理 Claude 账号技能 ↗",
+              destination: URL(string: "https://claude.ai/customize/skills/yours")!)
+          }
+        } else {
+          Text(
+            selected < 2
+              ? "个人技能通过配置开关管理，原文件保留。实际可用技能以当前客户端为准。"
+              : "关闭个人技能时，经确认后移到本机停用目录。重新启用时恢复原位。软件内的禁用设置仍然有效。"
+          )
+          .foregroundStyle(.secondary)
+        }
+      } else {
+        Text("这里只显示共享目录中的技能。点击“选择软件”调整显示列，隐藏的软件保留原有开关状态。")
+        if columns.contains(5) { Text("Claude 列仅管理本机 Claude Code。首次启用时会在 Claude 的个人技能目录创建链接。") }
+        Text("关闭 Antigravity、DeepSeek Harness 或 ZCode 的共享技能时，可能需要移动文件。保存前会列出变更。")
+      }
+    }.font(.callout).fixedSize(horizontal: false, vertical: true)
+  }
+  var filters: some View {
+    HStack(spacing: 8) {
+      Picker("技能来源", selection: $scope) {
+        ForEach(sources, id: \.self) { source in
+          let n = rows.filter { belongs($0) && (source == "all" || $0.origin == source) }.count
+          Text("\(labels[source]!)  \(n)").tag(source).help(paths[source] ?? "显示所有来源")
+        }
+      }.labelsHidden().pickerStyle(.segmented).frame(width: 350)
+      Spacer()
+      TextField("搜索名称或中文说明", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 275)
+      Menu {
+        Button("启用筛选结果") { setVisible(true) }
+        Button("关闭筛选结果") { setVisible(false) }
+      } label: {
+        Text("批量设置")
+      }.fixedSize().disabled(!rows.contains(where: matches))
+    }
+  }
+  var nativeHeader: some View {
+    HStack(spacing: 16) {
+      Text("技能与用途").frame(maxWidth: .infinity, alignment: .leading)
+      if selected == 5 { Text("导出").frame(width: 56) }
+      Text("来源").frame(width: 68)
+      Text("目录").frame(width: 44)
+      Text("启用").frame(width: 60)
+    }.font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+      .padding(.horizontal, 17).padding(.vertical, 9).background(.primary.opacity(0.045))
+  }
+  func nativeLine(_ i: Int) -> some View {
+    let row = rows[i]
+    let color: Color =
+      row.origin == "shared" ? .teal : (row.origin == "personal" ? .indigo : .secondary)
+    let name = labels[row.origin] ?? row.origin
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 16) {
+        HStack(spacing: 12) {
+          Image(systemName: symbols[row.name] ?? "puzzlepiece.extension")
+            .font(.system(size: 16, weight: .medium)).foregroundStyle(
+              row.enabled[selected] ? Color.teal : .secondary
+            )
+            .frame(width: 35, height: 35).background(
+              Color.teal.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+          VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 9) {
+              Text(row.title.isEmpty ? row.name : row.title).font(.headline).lineLimit(1)
+              if !row.title.isEmpty {
+                Text(row.name).font(.system(.caption, design: .monospaced)).lineLimit(1)
+                  .foregroundStyle(.secondary)
+              }
+              if initial[row.id] != row.enabled {
+                Text("待保存").font(.caption).foregroundStyle(.orange)
+              }
+            }
+            Button {
+              editing = row
+            } label: {
+              HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(brief(row)).font(.callout).multilineTextAlignment(.leading).lineLimit(2)
+                  .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "square.and.pencil").font(.caption).foregroundStyle(.teal)
+              }
+            }.buttonStyle(.plain).foregroundStyle(.secondary).help(brief(row) + "\n点击编辑中文说明")
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        if selected == 5 {
+          Button {
+            exportZip(row)
+          } label: {
+            Label("ZIP", systemImage: "square.and.arrow.up")
+          }
+          .buttonStyle(.borderless).frame(width: 56).help("导出到本机，供 Claude 聊天和 Cowork 上传")
+        }
+        Text(row.parked ? "已停用" : (row.split ? "已分配" : name)).font(.caption.weight(.medium))
+          .foregroundStyle(color)
+          .padding(.horizontal, 9).padding(.vertical, 4).background(
+            color.opacity(0.11), in: Capsule()
+          )
+          .frame(width: 68).help(row.path)
+        Button {
+          NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.path)])
+        } label: {
+          Image(systemName: "folder").foregroundStyle(.secondary)
+        }.buttonStyle(.plain).frame(width: 44).help(row.path).accessibilityLabel(
+          "显示 " + row.name + " 的位置")
+        Toggle(
+          full[selected] + " · " + row.name,
+          isOn: Binding(
+            get: { row.enabled[selected] },
+            set: { v in
+              if let j = rows.firstIndex(where: { $0.id == row.id }) {
+                rows[j].enabled[selected] = v
+              }
+            })
+        ).labelsHidden().toggleStyle(.switch).tint(.teal).frame(width: 60).disabled(
+          locked(row, selected))
+      }
+      if !row.issue.isEmpty { Text(row.issue).font(.caption).foregroundStyle(.orange) }
+      if selected == 5, let why = row.claudeIssue {
+        Text(why).font(.caption).foregroundStyle(.orange)
+      }
+      if selected == 5 && row.enabled[5] && row.claudeMode == "user-invocable-only" {
+        Text("Claude 仅允许手动调用").font(.caption).foregroundStyle(.secondary)
+      }
+    }.padding(.horizontal, 17).padding(.vertical, 12)
+  }
+  var tools: some View {
+    HStack {
+      TextField("搜索技能名称、说明或文件夹", text: $search).textFieldStyle(.roundedBorder)
+      Picker("批量设置", selection: $target) {
+        Text("已显示的软件").tag(-1)
+        ForEach(columns, id: \.self) { j in Text(full[j]).tag(j) }
+      }.frame(width: 216)
+      Button(search.isEmpty ? "全部启用" : "启用匹配项") { setVisible(true) }
+      Button(search.isEmpty ? "全部关闭" : "关闭匹配项") { setVisible(false) }
+
+    }.disabled(columns.isEmpty)
+  }
+  var tableHeader: some View {
+    HStack(spacing: 0) {
+      Text("技能 · \(rows.filter(matches).count)").font(.headline).frame(
+        maxWidth: .infinity, alignment: .leading)
+      ForEach(columns, id: \.self) { j in
+        let n = rows.filter { $0.origin == "shared" && $0.issue.isEmpty && $0.enabled[j] }.count
+        VStack(spacing: 3) {
+          Text(names[j]).fontWeight(.semibold)
+          Text("已启用 \(n)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }.frame(width: 88).help(full[j])
+      }
+    }.padding(.horizontal, 15).padding(.vertical, 10).background(.primary.opacity(0.045))
+  }
+  func line(_ i: Int) -> some View {
+    let row = rows[i]
+    return VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 0) {
+        intro(row)
+        ForEach(columns, id: \.self) { j in
+          if !locked(row, j) {
+            Toggle(
+              full[j] + " · " + row.name,
+              isOn: Binding(
+                get: { row.enabled[j] },
+                set: { v in
+                  if let index = rows.firstIndex(where: { $0.id == row.id }) {
+                    rows[index].enabled[j] = v
+                  }
+                })
+            ).labelsHidden().toggleStyle(.switch).tint(.teal).frame(width: 88)
+              .help(full[j] + " · " + (row.enabled[j] ? "启用" : "关闭"))
+          } else {
+            Text("—").foregroundStyle(.secondary).frame(width: 88).help(
+              row.claudeIssue ?? row.issue)
+          }
+        }
+      }
+      if !row.issue.isEmpty {
+        Text(row.issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+      }
+    }.padding(.horizontal, 15).padding(.vertical, 13)
+  }
+  var table: some View {
+    VStack(spacing: 0) {
+      if individual { nativeHeader } else { tableHeader }
+      Divider()
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(rows.indices, id: \.self) { i in
+            if matches(rows[i]) {
+              if individual { nativeLine(i) } else { line(i) }
+              Divider()
+            }
+          }
+        }
+      }.overlay {
+        if !rows.contains(where: matches) && !busy {
+          Text(
+            individual && scope != "all" && search.isEmpty
+              ? "此来源暂无技能   " + (paths[scope] ?? "") : "没有匹配的技能"
+          ).foregroundStyle(.secondary)
+        }
+      }
+    }.background(Color(nsColor: .controlBackgroundColor))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.1)))
+  }
+  var footer: some View {
+    HStack {
+      if busy {
+        ProgressView().controlSize(.small)
+      } else if !changes.isEmpty {
+        Text("已更改 \(changes.count) 个技能，需移动 \(moving.count) 项").foregroundStyle(.secondary)
+      } else if saved {
+        Label("已保存，请重启相关软件", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+      } else {
+        Text("已读取本机配置和目录").foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button("撤销更改") {
+        for i in rows.indices { if let value = initial[rows[i].id] { rows[i].enabled = value } }
+      }.disabled(changes.isEmpty)
+      Button("保存") { if moving.isEmpty { reload(save: true) } else { confirming = true } }
+        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(changes.isEmpty)
+    }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      top
+      if individual { filters } else { tools }
+      if !individual && columns.isEmpty {
+        VStack(spacing: 14) {
+          Image(systemName: "rectangle.split.3x1").font(.largeTitle).foregroundStyle(.teal)
+          Text("未选择要显示的软件").font(.headline)
+          Button("选择软件") { showChoices = true }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        table
+      }
+      information
+      Divider()
+      footer
+    }
+    .padding(22).frame(minWidth: 840, minHeight: 440).disabled(busy)
+    .onAppear {
+      if !upgraded {
+        if visibility == 31 { visibility = 63 }
+        upgraded = true
+      }
+      reload()
+    }
+    .task(id: stamp) { await translateLocal() }
+    .sheet(item: $editing) { row in
+      NoteEditor(
+        row: row, automatic: row.brief.isEmpty ? (translated[row.original] ?? "") : row.brief,
+        custom: notes[row.noteKey]
+      ) { value in
+        notes[row.noteKey] = value.isEmpty ? nil : value
+        UserDefaults.standard.set(notes, forKey: "skillNotes.zh")
+      }
+    }
+    .alert("确认调整技能目录？", isPresented: $confirming) {
+      Button("取消", role: .cancel) {}
+      Button("移动并保存") { reload(save: true) }
+    } message: {
+      Text(moveText)
+    }
+    .alert(
+      "配置工具提示", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })
+    ) {
+      Button("知道了") { failure = nil }
+    } message: {
+      Text(failure ?? "")
+    }
+    .alert("放弃未保存的更改并重新载入？", isPresented: $discard) {
+      Button("取消", role: .cancel) {}
+      Button("重新载入", role: .destructive) { reload() }
+    }
+  }
+}
+class Delegate: NSObject, NSApplicationDelegate {
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+@main struct SkillSwitchApp: App {
+  @NSApplicationDelegateAdaptor(Delegate.self) var delegate
+  var body: some Scene {
+    Window("技能开关", id: "harnessManager") { Panel() }.defaultSize(width: 963, height: 820)
+  }
+}
+struct NoteEditor: View {
+  let row: Entry
+  let automatic: String
+  let save: (String) -> Void
+  @State var text: String
+  @Environment(\.dismiss) var dismiss
+  init(row: Entry, automatic: String, custom: String?, save: @escaping (String) -> Void) {
+    self.row = row
+    self.automatic = automatic
+    self.save = save
+    _text = State(initialValue: custom ?? automatic)
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("中文说明").font(.title2.bold())
+      Text(row.name).font(.system(.body, design: .monospaced)).foregroundStyle(.secondary)
+      let raw = row.detail.isEmpty ? row.original : row.detail
+      if !raw.isEmpty {
+        Text("技能原文").font(.headline)
+        ScrollView {
+          Text(raw).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            .lineSpacing(3)
+        }.frame(maxHeight: 125)
+      }
+      Text("列表中显示的说明").font(.headline)
+      TextEditor(text: $text).font(.body).padding(6).frame(height: 94).overlay(
+        RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.3)))
+      Text("仅保存在本机技能开关中，不会修改技能文件或 Agent 的提示词。").font(.callout).foregroundStyle(.secondary)
+      HStack {
+        Button("恢复默认") { text = automatic }
+        Spacer()
+        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("保存说明") {
+          let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+          save(clean == automatic ? "" : clean)
+          dismiss()
+        }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+      }
+    }.padding(24).frame(width: 510)
+  }
+}
